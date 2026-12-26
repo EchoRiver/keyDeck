@@ -1,0 +1,348 @@
+import React,{useEffect,useRef,useState} from 'react';
+import {ArrowUp,ArrowUpRight,ArrowDownLeft,Folder,FolderOpen,File as FileIcon,HardDrive,Server,RefreshCw,Upload,Download,Pause,Play,X,Search,Unlink} from 'lucide-react';
+import {endpoint} from './Hosts';
+import {ServerPicker} from './ServerPicker';
+import {binding,readableError,type ServiceProps} from './serviceChannel';
+import {checkpoints,type Checkpoint} from './checkpoints';
+import {RecoveryCenter,human,outputFile} from './RecoveryCenter';
+import {listDirectory,transfer,type Directory,type Entry,type Task} from './transfers';
+import type {ServerItem} from './api';
+
+const sorter=new Intl.Collator('zh',{numeric:true});
+const compare=(a:Entry,b:Entry)=>Number(b.kind==='dir')-Number(a.kind==='dir')||sorter.compare(a.name,b.name);
+const join=(parent:string,name:string)=>parent.replace(/\/+$/,'')+'/'+name;
+const parent=(path:string)=>path.replace(/\/[^/]+\/?$/,'')||'/';
+const busy=(t:Task)=>['queued','running','paused'].includes(t.state);
+const label={queued:'等待中',running:'传输中',paused:'已暂停',failed:'失败',done:'已完成',cancelled:'已取消'};
+type Running={id:number;abort:AbortController;paused:boolean;wake?:()=>void};
+type Local=Entry&{file?:File;handle?:FileSystemFileHandle|FileSystemDirectoryHandle};
+type PickerWindow=Window & {showDirectoryPicker?:()=>Promise<FileSystemDirectoryHandle>;showSaveFilePicker?:(o:{suggestedName:string})=>Promise<FileSystemFileHandle>};
+const picker=window as PickerWindow;
+const icon='p-1.5 rounded-md hover:bg-slate-100 hover:text-blue-600 disabled:opacity-30';
+const field='min-w-0 flex-1 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs focus:border-blue-400';
+type Props=ServiceProps&{
+  owner:number; recoveryOpen:boolean;showRecovery:(open:boolean)=>void;onCount:(n:number)=>void;focusFiles:(id:string)=>void;
+  server?:ServerItem;hostColor:(n:string)=>string;change:(id:string)=>void;legacy:()=>void;visible:boolean;};
+
+function FileRows({items,remote,row}:{items:Local[];remote:boolean;row:(item:Local,remote:boolean,index:number)=>React.ReactNode}){
+  const container=useRef<HTMLDivElement>(null);
+  const [start,setStart]=useState(0);
+  const [count,setCount]=useState(32);
+  const height=36;
+  React.useLayoutEffect(()=>{
+    const node=container.current!;
+    const observer=new ResizeObserver(()=>setCount(Math.ceil(node.clientHeight/height)+12));
+    observer.observe(node);
+    return ()=>observer.disconnect();
+  },[]);
+  const top=Math.min(start,Math.max(0,items.length-count));
+  const end=Math.min(items.length,top+count);
+  return <div ref={container} data-files={remote?'remote':'local'} className="overflow-auto h-full"
+    onScroll={e=>setStart(Math.max(0,Math.floor(e.currentTarget.scrollTop/height)-6))}>
+    <div style={{paddingTop:top*height,paddingBottom:(items.length-end)*height}}>
+      {items.slice(top,end).map((item,i)=>row(item,remote,top+i))}
+    </div>
+  </div>;
+}
+
+export function SftpManager({owner,recoveryOpen,showRecovery,onCount,focusFiles,server,servers,change,hostColor,visible,legacy,ask,notify,onBusy}:Props){
+  const [directory,setDirectory]=useState<Directory>();
+  const [path,setPath]=useState('.');
+  const [filter,setFilter]=useState('');
+  const [error,setError]=useState('');
+  const [loading,setLoading]=useState(false);
+  const listing=useRef<AbortController>();
+  const [local,setLocal]=useState<Local[]>([]);
+  const [trail,setTrail]=useState<FileSystemDirectoryHandle[]>([]);
+  const [localFilter,setLocalFilter]=useState('');
+  const [dragging,setDragging]=useState(false);
+  const input=useRef<HTMLInputElement>(null);
+  const [tasks,setTasks]=useState<Task[]>([]);
+  const [saved,setSaved]=useState<Checkpoint[]>([]);
+  const refreshId=useRef(0);
+  const [storageError,setStorageError]=useState(false);
+  const refresh=React.useCallback(async()=>{
+    const id=++refreshId.current;
+    try{
+      const items=await checkpoints(owner);
+      if(id===refreshId.current){setSaved(items);setStorageError(false);}
+    }catch{if(id===refreshId.current)setStorageError(true);}
+  },[owner]);
+  useEffect(()=>{void refresh();},[refresh,recoveryOpen]);
+  const currentId=useRef('');
+  const available=saved.filter(cp=>!tasks.some(t=>busy(t)&&t.checkpoint?.id===cp.id)&&currentId.current!==cp.id);
+  useEffect(()=>onCount(available.length),[available.length,onCount]);
+  const current=useRef<Running>();
+  const serial=useRef(0);
+  const localVersion=useRef(0);
+  const target=server?binding(server):'';
+  const activeIds=JSON.stringify(Array.from(new Set(tasks.filter(busy).map(t=>t.server.id))));
+  useEffect(()=>{onBusy(JSON.parse(activeIds));},[activeIds]);
+  const shown=useRef('');
+  React.useLayoutEffect(()=>{
+    if(!visible||!server||shown.current===target)return;
+    shown.current=target;
+    listing.current?.abort();
+    setDirectory(undefined);setError('');setLoading(false);setFilter('');setPath(server?.default_dir||'.');
+  },[target,visible]);
+  useEffect(()=>()=>{listing.current?.abort();current.current?.abort.abort();current.current?.wake?.();},[]);
+  async function read(value:string){
+    if(!server)return;
+    listing.current?.abort();
+    const request=new AbortController();listing.current=request;
+    setLoading(true);setError('');
+    try{
+      const result=await listDirectory(server,value||'.',request.signal);
+      if(request.signal.aborted||shown.current!==target)return;
+      setPath(result.path);setDirectory(result);setFilter('');
+    }catch(e){if(!request.signal.aborted)setError(readableError(e));}
+    finally{if(listing.current===request)setLoading(false);}
+  }
+  async function browse(stack:FileSystemDirectoryHandle[]){
+    const id=++localVersion.current;
+    const rows:Local[]=[];
+    try{
+      const root=stack[stack.length-1] as FileSystemDirectoryHandle & {values():AsyncIterableIterator<FileSystemFileHandle|FileSystemDirectoryHandle>};
+      for await(const h of root.values()){
+        if(id!==localVersion.current)return;
+        rows.push({name:h.name,kind:h.kind==='directory'?'dir':'file',size:null,handle:h});
+        if(rows.length>=5000){notify('本机目录只显示前 5000 项');break;}
+      }
+      if(id===localVersion.current){setLocal(rows.sort(compare));setTrail(stack);setLocalFilter('');}
+    }catch(e){notify(readableError(e));}
+  }
+  async function chooseDirectory(){
+    try{if(picker.showDirectoryPicker)await browse([await picker.showDirectoryPicker()]);else input.current?.click();}
+    catch(e){if((e as Error).name!=='AbortError')notify('无法打开文件夹，可改用选择文件或拖拽上传。');}
+  }
+  function addFiles(files:File[]){
+    if(!files.length)return;
+    ++localVersion.current;setTrail([]);setLocalFilter('');
+    setLocal(files.map(file=>({name:file.name,size:file.size,kind:'file' as const,file})).sort(compare));
+  }
+  function patch(id:number,change:Partial<Task>){
+    setTasks(prev=>prev.map(t=>t.id===id?{...t,...change}:t));
+  }
+  function cancel(t:Task){
+    const running=current.current;
+    if(running?.id===t.id){running.abort.abort();running.wake?.();}
+    patch(t.id,{state:'cancelled',speed:0,message:t.state==='queued'?'':'取消请求已发出，请核对目标文件状态。'});
+  }
+  function pause(t:Task){
+    const running=current.current;
+    if(!running||running.id!==t.id)return;
+    running.paused=!running.paused;
+    if(!running.paused)running.wake?.();
+    patch(t.id,{state:running.paused?'paused':'running'});
+  }
+  useEffect(()=>{
+    if(current.current)return;
+    const t=tasks.find(x=>x.state==='queued');
+    if(!t)return;
+    if(!servers.some(s=>binding(s)===binding(t.server))){patch(t.id,{state:'failed',message:'主机已变更，请重新选择目标。'});return;}
+    const run:Running={id:t.id,abort:new AbortController(),paused:false};
+    current.current=run;
+    patch(t.id,{state:'running'});
+    let last=0, then=performance.now(), base=t.checkpoint?.offset||0, speed=0;
+    let cp=t.checkpoint;
+    let phase='';
+    transfer(t,{owner,checkpoint:value=>{cp=value;currentId.current=value.id;},signal:run.abort.signal,wait:async()=>{
+      while(run.paused && !run.abort.signal.aborted)await new Promise<void>((resolve,reject)=>{
+        const timer=window.setTimeout(()=>reject(new Error('暂停超过 10 分钟，已中止传输，请重新确认文件。')),600000);
+        run.wake=()=>{window.clearTimeout(timer);run.wake=undefined;resolve();};
+      });
+      if(run.abort.signal.aborted)throw new Error('已取消');
+    },progress:(value,stage='')=>{
+      const now=performance.now();
+      const elapsed=now-then;
+      if(stage){then=now;base=value;speed=0;}
+      else if(elapsed>=500){
+        const latest=(value-base)*1000/elapsed;
+        speed=speed?speed*0.6+latest*0.4:latest;
+        then=now;base=value;
+      }
+      if(now-last>=150||(!stage&&value===t.size)||!!stage!==!!phase){
+        patch(t.id,{progress:value,speed,message:stage});
+        last=now;phase=stage;
+      }
+    }}).then(warning=>{
+      patch(t.id,{state:'done',progress:t.size,speed:0,message:warning||(t.action==='download'&&!t.sink?'已交给浏览器保存':''),file:undefined,sink:undefined,checkpoint:undefined});
+      if(t.action==='upload'&&binding(t.server)===shown.current){
+        const name=t.path.split('/').pop()!;
+        setDirectory(d=>!d||d.path!==parent(t.path)||d.entries.some(e=>e.name===name)?d:
+          {...d,entries:[...d.entries,{kind:'file',name,size:t.size}]});
+      }
+    }).catch(e=>{
+      const cancelled=run.abort.signal.aborted;
+      const message=cancelled?'已中止本次传输。':readableError(e);
+      patch(t.id,{state:cancelled?'cancelled':'failed',checkpoint:cp,speed:0,progress:cp?.offset||0,
+        message:message+(cp?' 已保留断点。':'')});
+      if(!cancelled)notify('传输中断 · '+t.path.split('/').pop()+' · '+message);
+    }).finally(()=>{
+      current.current=undefined;currentId.current='';
+      setTasks(prev=>[...prev]);
+      void refresh();
+    });
+  },[tasks,servers]);
+  function upload(files:File[]){
+    if(!files.length||!server)return;
+    if(storageError)return notify('断点存储不可用，请先重新检查本机存储。');
+    if(shown.current!==target){notify('目标主机已变化，请重新选择文件。');return;}
+    if(!directory||loading){notify('请先读取并确认远程目录。');return;}
+    if(files.length>100){notify('一次最多添加 100 个文件');return;}
+    if(path!==directory.path){notify('目录输入已更改，请按 Enter 读取新目录后再上传。');return;}
+    const names=new Set(directory.entries.map(e=>e.name));
+    for(const t of tasks)if(busy(t)&&t.action==='upload'&&t.server.id===server.id&&parent(t.path)===directory.path)
+      names.add(t.path.split('/').pop()!);
+    for(const file of files){
+      if(names.has(file.name)||!file.name||/[\/\\\x00-\x1f]/.test(file.name)){notify('文件名无效或已存在，未加入队列 · '+file.name);return;}
+      names.add(file.name);
+    }
+    const batch=files.map(file=>({id:++serial.current,server,action:'upload' as const,file,path:join(path,file.name),size:file.size,state:'queued' as const,progress:0}));
+    ask({title:'确认上传 '+files.length+' 个文件',message:endpoint(server)+'\n'+path+'\n\n'+files.map(f=>f.name+' · '+human(f.size)).join('\n')+'\n\n同名文件不会覆盖。',confirmText:'加入传输队列',onConfirm:()=>setTasks(prev=>[...prev,...batch])});
+  }
+  async function download(item:Entry){
+    if(directory&&path!==directory.path){notify('请先按 Enter 确认当前远程目录。');return;}
+    if(!directory||!server||item.kind!=='file'||item.size==null)return;
+    if(storageError)return notify('断点存储不可用，请先重新检查本机存储。');
+    if(navigator.storage?.estimate){
+      const storage=await navigator.storage.estimate().catch(()=>undefined);
+      if(storage?.quota&&item.size*1.02>storage.quota-(storage.usage||0)){
+        notify('本机缓存空间不足，预计需要 '+human(item.size)+'。请清除旧断点后重试。');return;
+      }
+    }
+    const task:Task={id:++serial.current,server,action:'download',path:join(directory.path,item.name),size:item.size,state:'queued',progress:0};
+    try{
+      task.sink=await outputFile(item.name,task.size);
+      task.modified=item.modified;
+      setTasks(prev=>[...prev,task]);
+    }catch(e){if((e as Error).name!=='AbortError')notify(readableError(e));}
+  }
+  async function pickLocal(item:Local){
+    if(item.handle?.kind==='directory')return browse([...trail,item.handle]);
+    try{
+      const f=item.file||(item.handle?.kind==='file'?await item.handle.getFile():undefined);
+      if(f)upload([f]);
+    }catch(e){notify(readableError(e));}
+  }
+  function row(item:Local,remote:boolean,index:number){
+    const dir=item.kind==='dir';
+    const disabled=!dir&&(item.kind!=='file'||(remote?item.size==null:!directory||loading));
+    const act=()=>{if(remote){if(dir)void read(join(directory!.path,item.name));else void download(item);}else void pickLocal(item);};
+    return <div key={item.name+':'+index} className="group flex items-center gap-2 h-[36px] border-b border-slate-100 text-xs px-3 hover:bg-blue-50/60">
+      {dir?<Folder size={16} className="shrink-0 text-blue-500" fill="#dbeafe"/>:<FileIcon size={15} className="shrink-0 text-slate-400"/>}
+      {dir?<button className="truncate text-left hover:text-blue-600 flex-1 min-w-0" onClick={act}>{item.name}</button>:<span className="truncate flex-1" title={item.name}>{item.name}</span>}
+      <span className="text-slate-400 text-[11px] tabular-nums">{dir?'文件夹':item.kind==='link'?'链接':human(item.size)}</span>
+      <button disabled={disabled} className={icon} title={(dir?'打开 ':remote?'下载 ':'上传 ')+item.name} onClick={act}>
+        {dir?<FolderOpen size={14}/>:remote?<Download size={14}/>:<Upload size={14}/>}
+      </button>
+    </div>;
+  }
+  const remoteRows=React.useMemo(()=>{
+    const q=filter.toLowerCase();
+    return (directory?.entries||[]).filter(e=>e.name.toLowerCase().includes(q)).sort(compare);
+  },[directory,filter]);
+  const localRows=React.useMemo(()=>{
+    const q=localFilter.toLowerCase();
+    return local.filter(e=>e.name.toLowerCase().includes(q));
+  },[local,localFilter]);
+  const drawer=recoveryOpen?<RecoveryCenter saved={available} servers={servers} owner={owner} ask={ask} notify={notify}
+    close={()=>showRecovery(false)}
+    forget={id=>{
+      setSaved(prev=>prev.filter(cp=>cp.id!==id));
+      setTasks(prev=>prev.filter(t=>t.checkpoint?.id!==id));
+    }}
+    restore={(cp,s,file,sink)=>{
+      const t:Task={id:++serial.current,server:s,file,sink,action:cp.action,path:cp.path,size:cp.size,state:'queued',progress:cp.offset,checkpoint:cp};
+      setTasks(prev=>[...prev.filter(x=>x.checkpoint?.id!==cp.id),t]);
+      focusFiles(s.id);
+    }}/>:null;
+  if(!visible||!server)return drawer;
+  const active=tasks.filter(busy).length;
+  return <div className="flex flex-col min-w-0 flex-1 bg-slate-100 overflow-auto text-xs">
+    {drawer}
+    {storageError&&<div role="alert" className="p-3 bg-amber-50 text-amber-800">断点存储不可用，请允许本机存储并确认剩余磁盘空间。<button className="underline ml-2" onClick={()=>void refresh()}>重新检查</button></div>}
+    <div className="bg-white border-b px-5 py-3 flex items-center gap-3 flex-wrap">
+      <FolderOpen className="text-blue-600" size={18}/><h2 className="text-sm font-semibold">远程文件</h2>
+      <span className="text-blue-700 bg-blue-50 px-2 py-1 rounded">SFTP</span>
+      <button className="text-slate-500 hover:text-blue-600" onClick={legacy}>SSH 文件预览</button>
+      <div className="ml-auto"><ServerPicker servers={servers} value={server.id} onChange={change} hostColor={hostColor}/></div>
+    </div>
+    <div className="flex-1 grid grid-cols-2 gap-3 min-h-[300px] p-4 pb-3">
+      <section className="bg-white border rounded-xl min-w-0 flex flex-col overflow-hidden">
+        <div className="flex items-center gap-2 px-4 h-12 border-b shrink-0"><HardDrive size={16} className="text-slate-500"/><strong>本机</strong>
+          <button className="ml-auto kd-toggle" onClick={chooseDirectory}>打开文件夹</button>
+          <button className="kd-toggle" onClick={()=>input.current?.click()}>选择文件</button>
+          <input ref={input} type="file" multiple hidden onChange={e=>{addFiles(Array.from(e.target.files||[]));e.target.value='';}}/>
+        </div>
+        <div className="flex gap-1.5 items-center px-3 py-2">
+          <button className={icon} title="本机上级目录" disabled={trail.length<2} onClick={()=>browse(trail.slice(0,-1))}><ArrowUp size={15}/></button>
+          <span className="truncate text-slate-500">{trail.map(t=>t.name).join('/')||'已选文件'}</span>
+          <Search className="ml-auto text-slate-400 shrink-0" size={14}/><input className={field+' max-w-[45%]'} value={localFilter} onChange={e=>setLocalFilter(e.target.value)} placeholder="筛选本机文件"/>
+        </div>
+        <div className="flex-1 overflow-auto border-t">
+          {!localRows.length?<div className="h-full grid place-content-center text-center text-slate-400 gap-2">
+            <FolderOpen size={32} className="mx-auto text-slate-300"/>
+            {localFilter?'无匹配项':'选择本机文件，或拖入右侧上传'}
+          </div>:<FileRows key={trail.map(x=>x.name).join('/')+localFilter} items={localRows} remote={false} row={row}/>}
+        </div>
+        <div className="flex items-center px-4 py-2 border-t text-slate-500">{localRows.length} 项
+          {!trail.length&&localRows.length>0&&<button className="ml-auto text-blue-600 disabled:text-slate-400" disabled={!directory||loading} onClick={()=>upload(localRows.map(e=>e.file!))}>上传当前列表 →</button>}
+        </div>
+      </section>
+      <section className={'bg-white border rounded-xl min-w-0 flex flex-col overflow-hidden '+(dragging?'ring-2 ring-blue-500':'')}
+        onDragOver={e=>{e.preventDefault();setDragging(true);}} onDragLeave={()=>setDragging(false)}
+        onDrop={e=>{e.preventDefault();setDragging(false);const files=Array.from(e.dataTransfer.files);addFiles(files);upload(files);}}>
+        <div className="flex items-center gap-2 px-4 h-12 shrink-0 border-b">
+          <Server size={16} className="text-blue-600 shrink-0"/><strong className="truncate">{server.name}</strong>
+          <span className="mono text-slate-500 truncate">{endpoint(server)}</span>
+          {directory&&<button title="清空远程列表" className={icon+' ml-auto'} onClick={()=>{listing.current?.abort();setDirectory(undefined);setError('');}}><Unlink size={15}/></button>}
+        </div>
+        <form className="flex items-center px-3 gap-1.5 py-2 border-b" onSubmit={e=>{e.preventDefault();void read(path);}}>
+          <button type="button" className={icon} title="远程上级目录" disabled={!directory||directory.path==='/'||loading} onClick={()=>read(parent(directory!.path))}><ArrowUp size={15}/></button>
+          <input aria-label="远程目录" disabled={loading} className={field+' mono'} value={path} onChange={e=>setPath(e.target.value)} placeholder="输入远程目录，按 Enter 读取"/>
+          <button className={icon} title="读取远程目录" disabled={loading}><RefreshCw size={15} className={loading?'animate-spin':''}/></button>
+        </form>
+        {error&&<p role="alert" className="bg-red-50 text-red-700 p-3 break-all">{error}</p>}
+        <div className="flex-1 overflow-auto">
+          {!directory?<div className="h-full grid place-content-center text-center text-slate-500 gap-3">
+            <Server size={32} className="mx-auto text-blue-300"/>
+            {loading?<button className="kd-toggle" onClick={()=>listing.current?.abort()}>取消读取</button>:<>
+            <span>首次使用请先在终端核对主机指纹</span>
+            <button className="kd-action primary justify-center" onClick={()=>read(path)}>连接并读取远程目录</button></>}
+          </div>:remoteRows.length?<FileRows key={directory.path+filter} items={remoteRows} remote row={row}/>:<div className="py-12 text-center text-slate-400">{filter?'无匹配项':'目录为空，可将文件拖到这里'}</div>}
+        </div>
+        {directory&&<div className="flex items-center px-3 py-1.5 gap-2 text-slate-500 border-t">
+          <span className="truncate" title={directory.path}>{directory.path} · {remoteRows.length} 项 {directory.omitted?' · 已略过 '+directory.omitted+' 项':''}</span>
+          <input className={field+' ml-auto max-w-[42%]'} value={filter} onChange={e=>setFilter(e.target.value)} placeholder="筛选远程文件"/>
+        </div>}
+      </section>
+    </div>
+    <section className="mx-4 mb-4 rounded-xl border bg-white overflow-hidden min-h-[76px] max-h-[30%] flex flex-col">
+      <div className="px-4 py-3 flex gap-2 items-center border-b"><strong>传输队列</strong><span className="text-slate-500">{active} 个待完成</span>
+        <button className="ml-auto text-blue-600 kd-toggle" onClick={()=>showRecovery(true)}>恢复中心{available.length?' · '+available.length:''}</button>
+        <button className="text-slate-500 hover:text-blue-600" onClick={()=>setTasks(prev=>prev.filter(busy))}>清除已结束</button>
+      </div>
+      <div className="overflow-auto">
+        {!tasks.length&&<p className="text-slate-400 px-4 py-3">切换页面后传输会继续。中断后可在恢复中心手动续传，下载会占用本机缓存空间。</p>}
+        {tasks.map(t=><div key={t.id} className="flex items-center gap-3 px-4 py-2 border-b last:border-0">
+          {t.action==='upload'?<ArrowUpRight size={16} className="text-blue-600"/>:<ArrowDownLeft size={16} className="text-emerald-600"/>}
+          <div className="min-w-0 flex-1"><div className="truncate" title={endpoint(t.server)+' · '+t.path}>{t.server.name} · {t.path}</div>
+            {t.message&&<div className="text-[11px] text-slate-500 break-all">{t.message}</div>}
+          </div>
+          {t.state==='running'&&!!t.speed&&<span className="text-blue-600 tabular-nums">{human(t.speed)}/s</span>}
+          <span className="text-slate-500 tabular-nums">{human(t.progress)} / {human(t.size)}</span>
+          <progress className="w-24 h-1.5 accent-blue-600" value={t.state==='done'?1:t.progress/Math.max(1,t.size)} max={1}/>
+          <span className={t.state==='failed'?'text-red-600':t.state==='done'?'text-emerald-600':'text-slate-600'}>{label[t.state]}</span>
+          <div className="w-16 flex justify-end">
+            {(t.state==='running'||t.state==='paused')&&<button className={icon} title={t.state==='paused'?'继续传输':'暂停传输（最多 10 分钟）'} onClick={()=>pause(t)}>{t.state==='paused'?<Play size={14}/>:<Pause size={14}/>}</button>}
+            {busy(t)?<button title="取消传输" className={icon} onClick={()=>cancel(t)}><X size={14}/></button>:
+              t.state!=='done'&&<button className="text-blue-600" disabled={current.current?.id===t.id} onClick={()=>ask({
+                title:t.checkpoint?'断点续传':'重新传输',message:endpoint(t.server)+'\n'+t.path+'\n'+(t.checkpoint?.downloaded?'仅从本机缓存保存，不连接服务器。':t.checkpoint?'将校验已保存的 '+human(t.checkpoint.offset)+' 后继续。':'将从头开始传输。'),
+                confirmText:t.checkpoint?'继续传输':'重试',onConfirm:()=>patch(t.id,{state:'queued',progress:t.checkpoint?.offset||0,message:''})})}>{t.checkpoint?'续传':'重试'}</button>}
+          </div>
+        </div>)}
+      </div>
+    </section>
+  </div>;
+}

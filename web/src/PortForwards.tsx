@@ -1,0 +1,153 @@
+import React,{useEffect,useRef,useState} from 'react';
+import {ArrowRight,ArrowLeftRight,Globe,Network,Play,Square,Plus,Pencil,Trash2,X,ShieldCheck} from 'lucide-react';
+import {endpoint} from './Hosts';
+import {binding,identity,readableError,readLocal,saveLocal,serviceSocket,type ServiceProps} from './serviceChannel';
+
+const titles={local:'本地转发',remote:'远程转发',dynamic:'动态代理'};
+type Mode=keyof typeof titles;
+type Rule={id:string;name:string;serverId:string;bound:string;action:Mode;listen:number;destination:string;target_port:number};
+type Runtime={state:'starting'|'running'|'error'|'stopping';info?:string};
+const valid=(r:Rule)=>typeof r.id==='string'&&typeof r.name==='string'&&typeof r.serverId==='string'&&typeof r.bound==='string'&&
+  Object.hasOwnProperty.call(titles,r.action)&&Number.isInteger(r.listen)&&r.listen>0&&r.listen<=65535&&
+  (r.action==='dynamic'||(typeof r.destination==='string'&&!!r.destination.trim()&&Number.isInteger(r.target_port)&&r.target_port>0&&r.target_port<=65535));
+const address=(r:Rule)=>'127.0.0.1:'+r.listen;
+const dest=(r:Rule)=>r.action==='dynamic'?'SOCKS 5':(r.destination.includes(':')?'['+r.destination+']':r.destination)+':'+r.target_port;
+const names={starting:'正在启动',running:'监听中',error:'未建立',stopping:'停止中'};
+const field='mt-1.5 w-full min-w-0 px-3 py-2 border border-slate-200 rounded-lg text-[13px] font-normal bg-white';
+type Props=ServiceProps&{visible:boolean;storage:string};
+
+export function PortForwards({visible,servers,storage,notify,ask,onBusy}:Props){
+  const [rules,setRules]=useState<Rule[]>(()=>readLocal<Rule>(storage,valid));
+  const [draft,setDraft]=useState<Rule>();
+  const [status,setStatus]=useState<Record<string,Runtime>>({});
+  const [filter,setFilter]=useState('');
+  const sockets=useRef(new Map<string,WebSocket|null>());
+  useEffect(()=>()=>{sockets.current.forEach(ws=>ws?.close());sockets.current.clear();},[]);
+  const live=(id:string)=>['starting','running','stopping'].includes(status[id]?.state);
+  const activeIds=JSON.stringify(Array.from(new Set(rules.filter(r=>live(r.id)).map(r=>r.serverId))));
+  useEffect(()=>onBusy(JSON.parse(activeIds)),[activeIds]);
+  function update(id:string,value?:Runtime){
+    setStatus(old=>{const next={...old};if(value)next[id]=value;else delete next[id];return next;});
+  }
+  function save(rows:Rule[]){
+    if(!saveLocal(storage,rows,notify))return false;
+    setRules(rows);return true;
+  }
+  function stop(id:string){
+    const ws=sockets.current.get(id);
+    if(!ws){sockets.current.delete(id);update(id);return;}
+    update(id,{state:'stopping'});
+    if(ws.readyState===WebSocket.OPEN)ws.send('stop');
+    else {sockets.current.delete(id);ws.close();update(id);}
+  }
+  async function start(rule:Rule){
+    const s=servers.find(x=>x.id===rule.serverId);
+    if(!s||binding(s)!==rule.bound)return notify('主机已变更，请重新编辑规则。');
+    if(sockets.current.has(rule.id))return;
+    if(rules.some(x=>sockets.current.has(x.id)&&x.listen===rule.listen&&
+      (rule.action==='remote'?x.action==='remote'&&x.serverId===s.id:x.action!=='remote')))return notify('该监听端口已有运行中的规则。');
+    const id=rule.id;
+    sockets.current.set(id,null);update(id,{state:'starting'});
+    try{
+      const ws=await serviceSocket(s,'forward');
+      if(!sockets.current.has(id)){ws.close();return;}
+      sockets.current.set(id,ws);
+      const owns=()=>sockets.current.get(id)===ws;
+      const end=(info?:string)=>{
+        if(!owns())return;
+        sockets.current.delete(id);update(id,info?{state:'error',info}:undefined);ws.close();
+      };
+      ws.onopen=()=>{if(owns())ws.send(JSON.stringify({...identity(s),confirmed:true,action:rule.action,listen:rule.listen,destination:rule.destination,target_port:rule.target_port}));};
+      ws.onmessage=e=>{
+        if(!owns())return;
+        try{
+          const value=JSON.parse(e.data);
+          if(value.type==='error')end(value.message||'启动失败');
+          else if(value.type==='done')end();
+          else if(value.type==='listening'||value.type==='warning')update(id,{state:'running',info:value.message});
+        }catch{end('无法识别服务响应');}
+      };
+      ws.onclose=()=>end('转发通道已断开，检查网络后可手动启动。');
+      ws.onerror=()=>end('无法连接本机转发服务。');
+    }catch(e){sockets.current.delete(id);update(id,{state:'error',info:readableError(e)});}
+  }
+  function confirmStart(r:Rule){
+    const s=servers.find(x=>x.id===r.serverId);
+    if(!s)return;
+    const detail=r.action==='remote'?'远端监听 → 本机侧目标。服务器的 GatewayPorts 策略可能扩大监听范围，请先核对策略。':
+      r.action==='local'?'本机监听 → 服务器侧目标。':'在本机开放 SOCKS 代理，本机其他进程也能使用该端口。';
+    ask({title:'启动'+titles[r.action],message:r.name+' · '+endpoint(s)+'\n'+address(r)+' → '+dest(r)+'\n\n'+detail+'\n退出 KeyDeck 时转发会停止。',confirmText:'确认启动',danger:r.action==='remote',onConfirm:()=>start(r)});
+  }
+  if(!visible)return null;
+  const filtered=rules.filter(r=>[r.name,titles[r.action],address(r),dest(r),servers.find(s=>s.id===r.serverId)?.name].join(' ').toLowerCase().includes(filter.trim().toLowerCase()));
+  const edit=(fields:Partial<Rule>)=>setDraft(d=>d&&{...d,...fields});
+  return <div className="flex-1 min-w-0 overflow-y-auto bg-slate-100">
+    <div className="bg-white px-6 py-5 border-b space-y-4">
+      <div className="flex gap-3 items-center"><h1 className="text-xl font-bold">端口转发</h1>
+        <span className="text-xs text-slate-500">{rules.filter(r=>status[r.id]?.state==='running').length} 个监听中</span>
+        <button className="ml-auto kd-action primary" disabled={!servers.length} onClick={()=>setDraft({id:'',name:'',action:'local',serverId:servers[0]?.id||'',bound:'',listen:8080,destination:'127.0.0.1',target_port:80})}><Plus size={15}/>新建规则</button>
+      </div>
+      <div className="flex items-center gap-4 text-xs text-slate-500"><input className="rounded-lg border bg-slate-50 px-3 py-2.5 flex-1 max-w-md" placeholder="搜索名称、主机、类型或端口" value={filter} onChange={e=>setFilter(e.target.value)}/>
+        <ShieldCheck size={15} className="ml-auto text-emerald-600"/>规则保存在本机 · 仅手动启动</div>
+    </div>
+    <div className="p-5 space-y-3">
+      {!filtered.length&&<div className="rounded-xl flex flex-col items-center gap-3 border bg-white py-16 text-sm">
+        <Network size={32} className="text-blue-500"/><strong>{filter?'没有匹配的规则':'尚无转发规则'}</strong>
+        <p className="text-xs text-slate-500">{!servers.length?'先添加主机，再创建转发规则。':'可创建本地转发、远程转发或动态 SOCKS 代理。'}</p>
+      </div>}
+      {filtered.map(r=>{
+        const s=servers.find(x=>x.id===r.serverId);
+        const stale=!s||binding(s)!==r.bound;
+        const run=status[r.id];
+        return <article key={r.id} className="bg-white rounded-xl border p-4 space-y-3 text-xs">
+          <div className="flex items-center gap-2">
+            <span className="rounded-lg bg-blue-50 text-blue-600 p-2">{r.action==='dynamic'?<Globe size={17}/>:<ArrowLeftRight size={17}/>}</span>
+            <div className="min-w-0"><strong className="text-sm block truncate">{r.name}</strong><span className="text-slate-500">{titles[r.action]} · {s?.name||'主机已移除'}</span></div>
+            <span className={'ml-auto shrink-0 rounded px-2 py-1 '+(run?.state==='running'?'text-emerald-700 bg-emerald-50':run?.state==='error'?'text-red-700 bg-red-50':'text-slate-500 bg-slate-100')}>{run?names[run.state]:'已停止'}</span>
+            {live(r.id)?<button className="kd-action text-red-600" disabled={run?.state==='stopping'} onClick={()=>stop(r.id)}><Square size={13}/>停止</button>:
+              <button className="kd-action" disabled={stale} onClick={()=>confirmStart(r)}><Play size={13}/>启动</button>}
+            <button title="编辑规则" disabled={live(r.id)} className="kd-toggle disabled:opacity-30" onClick={()=>setDraft(r)}><Pencil size={14}/></button>
+            <button title="删除规则" disabled={live(r.id)} className="kd-toggle disabled:opacity-30" onClick={()=>ask({title:'删除转发规则',message:r.name+' · '+address(r),danger:true,confirmText:'删除',onConfirm:()=>{save(rules.filter(x=>x.id!==r.id));}})}><Trash2 size={14}/></button>
+          </div>
+          <div className="bg-slate-50 border border-slate-100 rounded-lg p-3 flex gap-4 items-center">
+            <div className="flex-1 min-w-0"><span className="block mb-1 text-slate-500">{r.action==='remote'?'远端监听':'本机监听'}</span><span className="mono">{address(r)}</span></div>
+            <ArrowRight size={15} className="text-slate-400"/>
+            <div className="flex-1 min-w-0"><span className="block mb-1 text-slate-500">SSH 主机</span><span className="mono break-all">{s?endpoint(s):'—'}</span></div>
+            <ArrowRight size={15} className="text-slate-400"/>
+            <div className="flex-1 min-w-0"><span className="block mb-1 text-slate-500">{r.action==='remote'?'本机侧目标':r.action==='dynamic'?'代理协议':'服务器侧目标'}</span><span className="mono break-all">{dest(r)}</span></div>
+          </div>
+          {(stale||run?.info)&&<p role="status" className="text-amber-700">{stale?'主机信息已更改，请编辑并重新确认。':run?.info}</p>}
+        </article>;
+      })}
+      {!!rules.length&&<p className="text-xs text-slate-500 px-1">监听中表示 SSH 已建立转发，目标服务的可用性取决于实际请求。使用跳板机时请填写实际地址。</p>}
+    </div>
+    {draft&&<div className="fixed inset-0 z-40 bg-slate-950/40 flex items-center justify-center p-5">
+      <form role="dialog" aria-label="转发规则" className="bg-white rounded-2xl p-6 w-full max-w-lg text-[13px] space-y-4 shadow-xl max-h-full overflow-auto"
+        onSubmit={e=>{
+          e.preventDefault();
+          const s=servers.find(x=>x.id===draft.serverId);
+          if(!s)return notify('请选择 SSH 主机。');
+          const next={...draft,name:draft.name.trim(),destination:draft.action==='dynamic'?'':draft.destination.trim(),target_port:draft.action==='dynamic'?0:draft.target_port,bound:binding(s),id:draft.id||crypto.randomUUID()};
+          if(!next.name||!valid(next)||(next.action!=='dynamic'&&!/^[a-z0-9:_.-]+$/i.test(next.destination)))return notify('请检查规则名称、目标地址和端口。');
+          if(save(draft.id?rules.map(r=>r.id===draft.id?next:r):[...rules,next])){update(next.id);setDraft(undefined);setFilter('');}
+        }}>
+        <div className="flex justify-between"><h2 className="font-bold text-lg">{draft.id?'编辑转发规则':'新建转发规则'}</h2><button type="button" title="关闭" onClick={()=>setDraft(undefined)}><X size={17}/></button></div>
+        <div className="grid grid-cols-3 gap-1 bg-slate-100 p-1 rounded-lg">
+          {(Object.keys(titles) as Mode[]).map(m=><button key={m} type="button" onClick={()=>edit({action:m})} className={'py-2 rounded-md '+(m===draft.action?'bg-white text-blue-600 shadow-sm font-semibold':'text-slate-600')}>{titles[m]}</button>)}
+        </div>
+        <label className="block">规则名称<input className={field} maxLength={64} required autoFocus value={draft.name} onChange={e=>edit({name:e.target.value})}/></label>
+        <label className="block">SSH 主机<select className={field} value={draft.serverId} onChange={e=>edit({serverId:e.target.value})}>
+          {servers.map(s=><option key={s.id} value={s.id}>{s.name} · {endpoint(s)}</option>)}
+        </select></label>
+        <div className="grid grid-cols-3 gap-3">
+          <label className="col-span-2">{draft.action==='remote'?'远端':'本机'}监听地址<input readOnly className={field+' text-slate-500'} value="127.0.0.1"/></label>
+          <label>监听端口<input type="number" className={field} required min={1} max={65535} value={draft.listen||''} onChange={e=>edit({listen:+e.target.value})}/></label>
+          {draft.action!=='dynamic'&&<><label className="col-span-2">{draft.action==='remote'?'本机侧':'服务器侧'}目标地址<input className={field} required value={draft.destination} onChange={e=>edit({destination:e.target.value})}/></label>
+          <label>目标端口<input type="number" required min={1} max={65535} className={field} value={draft.target_port||''} onChange={e=>edit({target_port:+e.target.value})}/></label></>}
+        </div>
+        <p className="text-xs bg-blue-50 text-blue-800 rounded-lg p-3 leading-5">{draft.action==='dynamic'?'应用可使用本机 SOCKS 代理，由 SSH 主机访问目标。':draft.action==='local'?'访问本机监听端口时，通过 SSH 主机连接目标服务。':'访问远端监听端口时，通过本机连接目标。请核实服务器的 GatewayPorts 策略。'}</p>
+        <div className="flex justify-end gap-2"><button className="kd-action" type="button" onClick={()=>setDraft(undefined)}>取消</button><button className="kd-action primary">保存规则</button></div>
+      </form>
+    </div>}
+  </div>;
+}

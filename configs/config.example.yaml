@@ -1,0 +1,25 @@
+server:
+  listen: "127.0.0.1:8080"
+  session_ttl_hours: 12
+
+security:
+  master_key_env: "KEY_MANAGER_MASTER_KEY"
+  default_read_only: true
+  edit_lock_ttl_seconds: 300
+  verify_window_seconds: 120
+  require_confirm_on_unlock: true
+  max_edit_file_bytes: 2097152
+
+storage:
+  db_path: "./data/key_manager.db"
+  backup_dir: "./data/backups"
+  trash_dir: "./data/trash"
+  # Leave empty to default to %USERPROFILE%\.ssh (Windows) or ~/.ssh (Linux)
+  local_keys_dir: ""
+  max_backups_per_file: 30
+
+files:
+  allowed_roots:
+    - name: "示例配置目录"
+      path: "./data/sandbox_files"
+      read_only: false
