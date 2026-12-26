@@ -369,6 +369,30 @@ with sync_playwright() as pw:
     assert page.evaluate('!services.length && !sockets.length')
     from recovery_scenarios import run as run_recovery
     run_recovery(page,shot)
+    updates = []
+    def latest(route):
+        updates.append(route.request.url)
+        route.fulfill(json={'tag_name':'v0.2.0','assets':[{'name':'KeyDeck-v0.2.0-windows-x64-setup.exe'}]})
+    page.route('https://api.github.com/repos/EchoRiver/keyDeck/releases/latest', latest)
+    page.add_init_script("""
+      window.__TAURI_INTERNALS__ = {invoke: async cmd => {
+        if(cmd === 'plugin:app|version') return '0.1.0';
+        if(cmd === 'get_api_base') return [location.origin, 'fake'];
+        if(cmd === 'open_releases') window.releaseOpened = true;
+      }};
+    """)
+    page.goto(BASE)
+    expect(page.get_by_text('发现新版本 v0.2.0')).to_be_visible(timeout=10000)
+    button('查看发布页').click()
+    assert page.evaluate('window.releaseOpened')
+    button('跳过此版本').click()
+    assert page.evaluate("localStorage.getItem('kd.updates.skip')") == 'v0.2.0'
+    page.reload()
+    page.get_by_title('检查更新',exact=True).click()
+    page.get_by_label('每天自动检查更新').uncheck()
+    button('检查更新').click()
+    expect(button('跳过此版本')).to_be_visible()
+    assert len(updates) == 2
     assert not failures, failures
     browser.close()
     print('Offline UI regression passed')

@@ -1,0 +1,87 @@
+# KeyDeck
+
+面向 Windows 的 SSH 桌面客户端。把常用主机、分屏终端、SFTP 传输和端口转发放在同一个工作台里。主机配置和操作记录保存在本机。
+
+[下载正式版](https://github.com/EchoRiver/keyDeck/releases) · [查看构建进度](https://github.com/EchoRiver/keyDeck/actions/workflows/windows-release.yml) · [Windows 验收说明](docs/Windows-RC.md)
+
+![KeyDeck 主机工作台，展示按环境和分组筛选的模拟主机](docs/screenshots/hosts.png)
+
+## 安装与更新
+
+Windows x64 需要 WebView2 Runtime 和 Windows OpenSSH 客户端。首次成功发布标签后，打开上方发布页，选择对应文件。以下以 `v0.1.1` 为例。
+
+| 文件 | 用途 |
+| --- | --- |
+| `KeyDeck-v0.1.1-windows-x64-setup.exe` | 安装或升级桌面客户端 |
+| `KeyDeck-v0.1.1-windows-x64.exe` | 直接运行，仍使用本机用户数据 |
+| `SHA256SUMS.txt` | 用 PowerShell 的 `Get-FileHash 文件名 -Algorithm SHA256` 核对下载结果 |
+
+桌面端默认每天通过 GitHub 公开 API 检查一次正式版。点击标题栏右侧的版本号，可手动检查、关闭自动检查或跳过某个版本。请求不附带主机清单、凭据或会话内容。遇到限流或网络故障时，可直接打开发布页。
+
+发现新版后，先保存工作、结束传输并关闭客户端，再运行安装包。应用不会自行下载安装或强制重启。早期没有版本按钮的构建需要先手动升级一次。当前工作流未配置 Windows 代码签名。
+
+## 从工作台开始
+
+- **连接主机**　点击「新增主机」或「导入 SSH 配置」，用环境和分组筛选。双击主机发起连接，首次连接时请通过可信渠道核对主机指纹。
+- **切换会话**　按 `Ctrl+K` 快速查找主机。多标签和分屏适合同时查看多台机器。保存工作空间可复用布局，恢复布局后再选择连接。
+- **执行命令**　在「常用命令」维护命令模板。向多个终端发送前，核对目标会话和实际命令。
+- **管理转发**　在「端口转发」保存规则，需要时手动启动，完成后停止监听。
+- **恢复传输**　打开「远程文件 → 恢复中心」或顶部「断点」。上传需要重新选择原文件，下载需要重新选择保存位置。确认后才会发起续传连接。
+
+![离线模拟的上传和下载断点，各完成一半](docs/screenshots/recovery.png)
+
+只有已经保存的断点可以恢复。下载缓存占用本机存储，清除应用数据可能使断点失效。关键文件应另行核对完整校验值。两张截图均来自离线测试，使用模拟主机。
+
+## 本地构建
+
+准备 Git、Node.js 22.22 或更新的兼容版本、npm、Rust stable MSVC 工具链、Visual Studio C++ Build Tools 和 Windows SDK。以下命令使用 PowerShell。
+
+```powershell
+git clone https://github.com/EchoRiver/keyDeck.git
+cd keyDeck
+npm.cmd ci --prefix web
+npm.cmd --prefix web run build
+cargo build --locked --release --manifest-path src-tauri/Cargo.toml --features custom-protocol
+.\src-tauri\target\release\keydeck-desktop.exe
+```
+
+桌面端会启动内嵌的 Rust 后端，无需单独运行 API 服务。修改前端后应重新构建前端和桌面程序。仅执行本地构建不会触发 GitHub 发布。
+
+### 离线回归
+
+在已安装依赖并完成前端构建的工作区运行。界面测试另需 Python、Playwright 和 Microsoft Edge，使用模拟 API 和 WebSocket。
+
+```powershell
+cargo test --offline --locked
+node --experimental-strip-types --test web/tests/*.test.mjs
+python -B -X utf8 web/tests/offline_ui.py
+```
+
+## 维护者发版
+
+将要发布的提交推送至 GitHub 后，在该提交上创建并推送一个新标签。下例会触发实际发布，请按需要替换版本号。
+
+```powershell
+git tag v0.1.1
+git push origin v0.1.1
+```
+
+[Windows 发布工作流](.github/workflows/windows-release.yml) 接受 `v主版本.次版本.修订号`，每段为 0 至 65535 的整数，不能有多余前导零。请递增版本号，避免重复使用旧标签。
+
+1. Windows runner 在临时工作区用标签设置应用版本，构建前端，运行 Node 和 Rust 测试。
+2. Tauri 生成 x64 EXE 和 NSIS 安装包，计算 SHA256。
+3. 独立发布任务复核校验值，通过 GitHub Actions 自带的令牌创建 Release 并附上文件。仓库需启用 Actions 并允许发布任务写入仓库内容。
+
+普通分支推送不会发布版本。请限制发布标签的创建权限。若发布失败，先查看 Actions 日志和现有 Release，再决定重试或发布修订版。
+
+## 项目结构
+
+| 路径 | 内容 |
+| --- | --- |
+| [web/src](web/src) | React、TypeScript、xterm.js、传输队列和更新提示 |
+| [src](src) | Rust、Axum、SQLite、SSH 和文件服务 |
+| [src-tauri](src-tauri) | 桌面窗口、内嵌服务和打包配置 |
+| [web/tests](web/tests) | 终端模型、版本判断和离线 UI 测试 |
+| [configs/config.example.yaml](configs/config.example.yaml) | 示例配置 |
+
+提交前请检查暂存文件。不要将真实主机清单、密钥、数据库、备份、传输缓存或包含敏感信息的截图加入仓库。

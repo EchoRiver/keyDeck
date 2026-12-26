@@ -1,0 +1,75 @@
+name: Windows release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref_type == 'tag' && !github.event.deleted
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Set application version from tag
+        run: node scripts/release-version.mjs
+      - name: Build and test
+        run: |
+          npm ci --prefix web --replace-registry-host=always --registry=https://registry.npmjs.org
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm --prefix web run build
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          node --experimental-strip-types --test web/tests/*.test.mjs
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked
+      - name: Bundle Windows x64 installer
+        run: .\web\node_modules\.bin\tauri.cmd build --bundles nsis -- --locked
+      - name: Collect executables and checksums
+        run: |
+          $dir = 'src-tauri/target/release'
+          $setup = @(Get-ChildItem "$dir/bundle/nsis/*-setup.exe" -File)
+          if ($setup.Count -ne 1) { throw 'Expected exactly one NSIS installer' }
+          New-Item -ItemType Directory -Path release
+          $base = "release/KeyDeck-$env:GITHUB_REF_NAME-windows-x64"
+          Copy-Item $setup[0].FullName "$base-setup.exe"
+          Copy-Item "$dir/keydeck-desktop.exe" "$base.exe"
+          Get-ChildItem release/*.exe | ForEach-Object {
+            "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)"
+          } | Set-Content release/SHA256SUMS.txt -Encoding ascii
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: release/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-x64
+      - name: Verify and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          sha256sum -c SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
+            --title "KeyDeck $GITHUB_REF_NAME" ./*.exe SHA256SUMS.txt

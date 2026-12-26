@@ -33,6 +33,7 @@ import {
   Square,
 } from 'lucide-react';
 import { Network, PanelsTopLeft } from 'lucide-react';
+import UpdateNotice from './UpdateNotice';
 import { PortForwards } from './PortForwards';
 import { SftpManager } from './SftpManager';
 import { RunCommand } from './RunCommand';
@@ -1324,6 +1325,7 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
         {/* 一体化窗口控制按钮（最小化 / 最大化 / 关闭） */}
         {isTauriApp && (
           <div className="flex items-center h-full shrink-0">
+            <UpdateNotice />
             <button
               type="button"
               onClick={() => handleWindowAction('min')}
