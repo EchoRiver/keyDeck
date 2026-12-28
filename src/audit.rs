@@ -13,6 +13,8 @@ pub struct AuditLogEntry {
     pub created_at: String,
 }
 
+const MAX_AUDIT_LOGS: i64 = 5_000;
+
 pub fn record(
     conn: &Connection,
     user_id: Option<i64>,
@@ -24,10 +26,28 @@ pub fn record(
 ) {
     let now = chrono::Utc::now().to_rfc3339();
     let detail_str = serde_json::to_string(&detail).unwrap_or_else(|_| "{}".into());
+    if conn
+        .execute(
+            "INSERT INTO audit_logs (user_id, ip, action, target, status, detail, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![user_id, ip, action, target, status, detail_str, now],
+        )
+        .is_ok()
+    {
+        prune_excess(conn, MAX_AUDIT_LOGS);
+    }
+}
+
+fn prune_excess(conn: &Connection, keep: i64) {
+    if keep <= 0 {
+        return;
+    }
     let _ = conn.execute(
-        "INSERT INTO audit_logs (user_id, ip, action, target, status, detail, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![user_id, ip, action, target, status, detail_str, now],
+        "DELETE FROM audit_logs
+         WHERE id < (
+             SELECT id FROM audit_logs ORDER BY id DESC LIMIT 1 OFFSET ?1
+         )",
+        params![keep - 1],
     );
 }
 
@@ -66,4 +86,44 @@ fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AuditLogEntry> {
         detail: row.get(6)?,
         created_at: row.get(7)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prunes_oldest_entries_beyond_retention_limit() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE audit_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER,
+                ip TEXT NOT NULL,
+                action TEXT NOT NULL,
+                target TEXT NOT NULL,
+                status TEXT NOT NULL,
+                detail TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );",
+        )
+        .unwrap();
+
+        for i in 1..=8 {
+            record(
+                &conn,
+                Some(1),
+                "127.0.0.1",
+                "test.action",
+                &format!("t{i}"),
+                "success",
+                serde_json::json!({}),
+            );
+            prune_excess(&conn, 5);
+        }
+
+        let rows = query(&conn, None, 20).unwrap();
+        let targets: Vec<&str> = rows.iter().map(|r| r.target.as_str()).collect();
+        assert_eq!(targets, vec!["t8", "t7", "t6", "t5", "t4"]);
+    }
 }

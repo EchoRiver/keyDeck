@@ -816,9 +816,13 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
     const dismiss = () => { setTabMenu(null); setSnippetMenu(null); };
     const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') { setTabMenu(null); setSnippetMenu(null); } };
     window.addEventListener('click', dismiss);
+    window.addEventListener('contextmenu', dismiss);
+    window.addEventListener('scroll', dismiss, true);
     window.addEventListener('keydown', onKey);
     return () => {
       window.removeEventListener('click', dismiss);
+      window.removeEventListener('contextmenu', dismiss);
+      window.removeEventListener('scroll', dismiss, true);
       window.removeEventListener('keydown', onKey);
     };
   }, [tabMenu, snippetMenu]);
@@ -2900,6 +2904,16 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
                 {nav==='hosts' && <Hosts servers={servers} items={filteredServers} groups={groups} group={selectedGroup}
               selectGroup={setSelectedGroup} rename={g=>setRenamingGroup({oldName:g,newName:g})}
               add={openNewHostModal} edit={openEditHostModal} connect={openTerminalTab} manage={openHostTab}
+              openSftp={s => { setSelectedHostId(s.id); setLegacyFiles(false); setActiveTopTab('sftp'); }}
+              openPubkeys={s => { setSelectedHostId(s.id); setHostSubTab('keys'); setActiveTopTab('pubkeys'); }}
+              copySsh={s => {
+                const host = s.host.includes(':') && !s.host.startsWith('[') ? '[' + s.host + ']' : s.host;
+                const port = s.port === 22 ? '' : ' -p ' + s.port;
+                const idPath = s.identity_file_path?.trim();
+                const idFlag = idPath ? ' -i ' + (/\s/.test(idPath) ? `"${idPath}"` : idPath) : '';
+                void copyText('ssh' + idFlag + port + ' ' + s.username + '@' + host, '已复制 SSH 连接命令');
+              }}
+              remove={handleDeleteHost}
               pin={async s=>{
                 try{
                   await apiFetch('/api/v1/servers/'+s.id+'/pin',{method:'PATCH',body:JSON.stringify({is_pinned:!s.is_pinned})});
@@ -3265,6 +3279,7 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
                                 onClick={() => copyText(sn.command, `已复制「${sn.name}」`)}
                                 onContextMenu={(e) => {
                                   e.preventDefault();
+                                  e.stopPropagation();
                                   setSnippetMenu({ snippet: sn, x: e.clientX, y: e.clientY });
                                 }}
                                 title={`${sn.command}\n左键复制 · 右键菜单`}
@@ -3308,6 +3323,7 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
                                 key={sn.id}
                                 onContextMenu={(e) => {
                                   e.preventDefault();
+                                  e.stopPropagation();
                                   setSnippetMenu({ snippet: sn, x: e.clientX, y: e.clientY });
                                 }}
                                 className="px-4 py-2.5 flex items-center justify-between gap-3 hover:bg-slate-50"

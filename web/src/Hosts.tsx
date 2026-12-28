@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { ArrowRight, Clock, Download, Folder, LayoutGrid, List, Pencil, Pin, Plus, RefreshCw, Search, Server, Settings2, Star, Terminal, X } from 'lucide-react';
+import { ArrowRight, Clock, Copy, Download, Folder, FolderOpen, KeyRound, LayoutGrid, List, Pencil, Pin, Plus, RefreshCw, Search, Server, Settings2, Star, Terminal, Trash2, X } from 'lucide-react';
 import type { ServerItem, SnippetItem } from './api';
 
 export function endpoint(s: ServerItem) {
@@ -33,6 +33,10 @@ interface HostsProps {
   edit:(s:ServerItem)=>void;
   connect:(s:ServerItem)=>void;
   manage:(s:ServerItem)=>void;
+  openSftp?:(s:ServerItem)=>void;
+  openPubkeys?:(s:ServerItem)=>void;
+  copySsh?:(s:ServerItem)=>void;
+  remove?:(s:ServerItem)=>void;
   pin:(s:ServerItem)=>void;
   local:()=>void;
   importConfig:()=>void;
@@ -56,10 +60,26 @@ interface HostsProps {
 export function Hosts(p: HostsProps) {
   const [index, setIndex] = useState(-1);
   const [recentOnly,setRecentOnly] = useState(false);
+  const [ctxMenu, setCtxMenu] = useState<{ server: ServerItem; x: number; y: number } | null>(null);
   const items = recentOnly ? p.recent.flatMap(id => p.items.filter(s => s.id === id)) : p.items;
   const candidate = parseTarget(p.query);
   const target = items[index] ?? (items.length === 1 ? items[0] : undefined);
   useEffect(() => {setIndex(-1);}, [p.group,p.env,p.pinned,p.list,recentOnly,p.query]);
+  useEffect(() => {
+    if (!ctxMenu) return;
+    const dismiss = () => setCtxMenu(null);
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setCtxMenu(null); };
+    window.addEventListener('click', dismiss);
+    window.addEventListener('contextmenu', dismiss);
+    window.addEventListener('scroll', dismiss, true);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('click', dismiss);
+      window.removeEventListener('contextmenu', dismiss);
+      window.removeEventListener('scroll', dismiss, true);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [ctxMenu]);
   useEffect(() => {
     if (index >= 0) document.getElementById('kd-host-'+items[index]?.id)?.scrollIntoView({block:'nearest'});
   }, [index]);
@@ -142,6 +162,7 @@ export function Hosts(p: HostsProps) {
             const selected=index>=0?index===i:p.selected===s.id;
             return <article key={s.id} id={'kd-host-'+s.id} onClick={()=>{p.select(s.id);setIndex(i);}}
               onDoubleClick={e=>{if(!(e.target as Element).closest('button'))p.connect(s);}}
+              onContextMenu={e=>{e.preventDefault();e.stopPropagation();p.select(s.id);setIndex(i);setCtxMenu({server:s,x:e.clientX,y:e.clientY});}}
               className={'bg-white cursor-pointer transition '+(p.list?'flex items-center gap-3 py-2 px-4 hover:bg-slate-50 ':'border border-slate-200 rounded-xl p-4 hover:border-blue-300 hover:shadow-sm ')+(selected?'ring-2 ring-inset ring-blue-500':'')}>
               <div className="flex items-center gap-3 min-w-0 flex-1">
                 <div style={{background:p.color(s.name)+'13',color:p.color(s.name)}} className="rounded-lg w-9 h-9 flex items-center justify-center shrink-0"><Server size={18}/></div>
@@ -164,6 +185,70 @@ export function Hosts(p: HostsProps) {
         </div>
       </>}
     </div>
+    {ctxMenu && (
+      <div
+        onClick={(e) => e.stopPropagation()}
+        style={{
+          left: Math.min(ctxMenu.x, window.innerWidth - 176),
+          top: Math.min(ctxMenu.y, window.innerHeight - 250),
+        }}
+        className="fixed z-50 w-40 bg-white border border-slate-200 rounded-xl shadow-xl py-1 text-xs text-slate-700"
+      >
+        <button
+          type="button"
+          onClick={() => { const s = ctxMenu.server; setCtxMenu(null); p.connect(s); }}
+          className="w-full px-3 py-1.5 text-left hover:bg-slate-100 flex items-center gap-2"
+        >
+          <Terminal size={14} className="text-slate-400" /> 打开终端
+        </button>
+        {p.openSftp && (
+          <button
+            type="button"
+            onClick={() => { const s = ctxMenu.server; setCtxMenu(null); p.openSftp?.(s); }}
+            className="w-full px-3 py-1.5 text-left hover:bg-slate-100 flex items-center gap-2"
+          >
+            <FolderOpen size={14} className="text-slate-400" /> 打开 SFTP
+          </button>
+        )}
+        {p.copySsh && (
+          <button
+            type="button"
+            onClick={() => { const s = ctxMenu.server; setCtxMenu(null); p.copySsh?.(s); }}
+            className="w-full px-3 py-1.5 text-left hover:bg-slate-100 flex items-center gap-2"
+          >
+            <Copy size={14} className="text-slate-400" /> 复制 SSH 命令
+          </button>
+        )}
+        {p.openPubkeys && (
+          <button
+            type="button"
+            onClick={() => { const s = ctxMenu.server; setCtxMenu(null); p.openPubkeys?.(s); }}
+            className="w-full px-3 py-1.5 text-left hover:bg-slate-100 flex items-center gap-2"
+          >
+            <KeyRound size={14} className="text-slate-400" /> 公钥管理
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={() => { const s = ctxMenu.server; setCtxMenu(null); p.edit(s); }}
+          className="w-full px-3 py-1.5 text-left hover:bg-slate-100 flex items-center gap-2"
+        >
+          <Pencil size={14} className="text-slate-400" /> 编辑
+        </button>
+        {p.remove && (
+          <>
+            <div className="my-1 border-t border-slate-100" />
+            <button
+              type="button"
+              onClick={() => { const s = ctxMenu.server; setCtxMenu(null); p.remove?.(s); }}
+              className="w-full px-3 py-1.5 text-left hover:bg-red-50 text-red-600 flex items-center gap-2"
+            >
+              <Trash2 size={14} /> 删除
+            </button>
+          </>
+        )}
+      </div>
+    )}
   </div>;
 }
 interface PickerProps {

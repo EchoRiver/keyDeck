@@ -200,8 +200,8 @@ with sync_playwright() as pw:
     button('常用命令').click()
     page.get_by_title('选择服务器运行').click()
     dialog=page.get_by_role('dialog',name='运行命令')
-    dialog.locator('select').select_option('2')
-    dialog.locator('input').fill('nginx')
+    dialog.get_by_text('API Worker').click()
+    dialog.locator('input[type="text"]').fill('nginx')
     dialog.get_by_text('核对并执行').click()
     assert not run
     shot('confirm')
@@ -423,6 +423,7 @@ with sync_playwright() as pw:
         if(cmd === 'plugin:app|version') return '0.1.0';
         if(cmd === 'get_api_base') return [location.origin, 'fake'];
         if(cmd === 'open_releases') window.releaseOpened = true;
+        if(cmd === 'plugin:updater|check' || cmd === 'fetch_latest_release_checksums') throw new Error('offline');
       }};
     """)
     page.goto(BASE)

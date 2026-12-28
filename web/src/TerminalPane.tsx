@@ -3,7 +3,7 @@ import { Terminal as XTerm } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
 import {
-  ArrowLeftRight, Braces, ChevronDown, ChevronUp, Columns2, ExternalLink, Minus, MoreHorizontal,
+  ArrowLeftRight, Braces, Check, ChevronDown, ChevronUp, Columns2, Copy, ExternalLink, Minus, MoreHorizontal,
   Palette, Plus, Power, RefreshCw, Rows2, Search, Send, Settings2, Trash2, X,
 } from 'lucide-react';
 import { getStoredToken, resolveApiBase, type ServerItem, type SnippetItem } from './api';
@@ -62,6 +62,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   const answerRef = useRef<((id: string, approve: boolean) => void) | null>(null);
   const [nonce, setNonce] = useState(0);
   const [panel, setPanel] = useState<'snippets' | 'appearance' | 'more' | null>(null);
+  const [copiedAi, setCopiedAi] = useState(false);
   const [snipFilter, setSnipFilter] = useState('');
   const [showSearch, setShowSearch] = useState(false);
   const [searchTerm, setSearchTerm] = useState('');
@@ -88,6 +89,46 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   useLayoutEffect(() => {
     if (controlsRef.current) controlsRef.current.inert = Boolean(review || confirm || trust);
   }, [!!review, confirm, trust]);
+
+  const copyRecentOutputForAi = async () => {
+    const term = termRef.current;
+    if (!term) return;
+    const buf = term.buffer.active;
+    const logicalLines: string[] = [];
+    for (let i = 0; i < buf.length; i++) {
+      const line = buf.getLine(i);
+      if (!line) continue;
+      const text = line.translateToString(true);
+      if (line.isWrapped && logicalLines.length > 0) {
+        logicalLines[logicalLines.length - 1] += text;
+      } else {
+        logicalLines.push(text);
+      }
+    }
+    while (logicalLines.length > 0 && !logicalLines[logicalLines.length - 1].trim()) {
+      logicalLines.pop();
+    }
+    const tail = logicalLines.slice(-100);
+    const title = server?.name ?? (isLocal ? '本地终端' : endpoint);
+    const payload = [
+      `## 终端最近输出（KeyDeck）`,
+      `- 会话：${title}${!isLocal ? ` (${endpoint})` : ''}`,
+      `- 状态：${stateLabel}`,
+      `- 行数：最近 ${tail.length} 行`,
+      ``,
+      '```text',
+      tail.length ? tail.join('\n') : '(当前终端缓冲区无输出)',
+      '```',
+    ].join('\n');
+    try {
+      await navigator.clipboard.writeText(payload);
+      setCopiedAi(true);
+      onNotify?.(`已复制最近 ${tail.length} 行终端输出（可直接粘贴给 AI）`);
+      window.setTimeout(() => setCopiedAi(false), 1800);
+    } catch {
+      onNotify?.('无法写入剪贴板，请手动选中终端文本复制');
+    }
+  };
 
   const runBufferSearch = (kw: string, jumpTo = 0) => {
     const term = termRef.current;
@@ -383,6 +424,10 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
             </>}
             <button type="button" className={tool} title="搜索终端输出 (Ctrl+F)" aria-pressed={showSearch}
               onClick={() => { setPanel(null); setShowSearch(v => !v); }}><Search size={15} /></button>
+            <button type="button" className={tool} title="复制最近 100 行输出给 AI"
+              onClick={() => void copyRecentOutputForAi()}>
+              {copiedAi ? <Check size={15} className="text-emerald-400" /> : <Copy size={15} />}
+            </button>
             <button type="button" className={tool} title="常用命令" aria-pressed={panel === 'snippets'}
               onClick={() => setPanel(v => v === 'snippets' ? null : 'snippets')}><Braces size={16} /></button>
             <button type="button" className={tool} title="终端外观" aria-pressed={panel === 'appearance'}
