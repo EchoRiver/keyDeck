@@ -30,7 +30,7 @@ import {
   Eye,
   Menu,
   Minus,
-  MoreHorizontal,
+  ChevronDown,
   Square,
 } from 'lucide-react';
 import { Network, PanelsTopLeft } from 'lucide-react';
@@ -218,7 +218,7 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
   const [renamingGroup, setRenamingGroup] = useState<{ oldName: string; newName: string } | null>(null);
   const [tabMenu, setTabMenu] = useState<{ tabId: string; x: number; y: number } | null>(null);
   const [snippetMenu, setSnippetMenu] = useState<{ snippet: SnippetItem; x: number; y: number } | null>(null);
-  const [openKeyMenuId, setOpenKeyMenuId] = useState<string | null>(null);
+  const [openKeyMenu, setOpenKeyMenu] = useState<{ key: KeyItem; x: number; y: number } | null>(null);
   const [selectedSnippetCategory, setSelectedSnippetCategory] = useState<string>('all');
   const [snCategoryOpen, setSnCategoryOpen] = useState(false);
   const restoreWorkspace=(layouts:SessionLayout[])=>{
@@ -830,9 +830,9 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
   const closeTopTab=(id:string,e:React.MouseEvent)=>{e.stopPropagation();closeTabsByScope(id,'current');};
 
   useEffect(() => {
-    if (!tabMenu && !snippetMenu && !openKeyMenuId) return;
-    const dismiss = () => { setTabMenu(null); setSnippetMenu(null); setOpenKeyMenuId(null); };
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') { setTabMenu(null); setSnippetMenu(null); setOpenKeyMenuId(null); } };
+    if (!tabMenu && !snippetMenu && !openKeyMenu) return;
+    const dismiss = () => { setTabMenu(null); setSnippetMenu(null); setOpenKeyMenu(null); };
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') { setTabMenu(null); setSnippetMenu(null); setOpenKeyMenu(null); } };
     window.addEventListener('click', dismiss);
     window.addEventListener('contextmenu', dismiss);
     window.addEventListener('scroll', dismiss, true);
@@ -843,7 +843,7 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
       window.removeEventListener('scroll', dismiss, true);
       window.removeEventListener('keydown', onKey);
     };
-  }, [tabMenu, snippetMenu, openKeyMenuId]);
+  }, [tabMenu, snippetMenu, openKeyMenu]);
 
   const openEditSnippet = (sn: SnippetItem) => {
     setEditingSnippetId(sn.id);
@@ -3042,7 +3042,7 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
                         }
                         return shownKeys.map((k) => {
                         const inactive = k.status !== 'active' || Boolean(k.expires_at && Date.parse(k.expires_at) <= Date.now());
-                        const menuOpen = openKeyMenuId === k.id;
+                        const menuOpen = openKeyMenu?.key.id === k.id;
                         return (
                         <div key={k.id} className="py-2.5 flex items-center justify-between gap-3">
                           <div className="min-w-0">
@@ -3054,117 +3054,33 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
                             <div className="text-xs text-slate-500 mt-1">{k.key_type} · {k.expires_at ? new Date(k.expires_at).toLocaleString()+' 到期':'长期有效'}</div>
                             {k.note && <div className="text-[11px] text-slate-500 mt-0.5 truncate">备注：{k.note}</div>}
                           </div>
-                          <div className="flex items-center gap-1.5 shrink-0 relative">
-                            {k.public_content ? (
-                              <button
-                                type="button"
-                                onClick={() => copyText(k.public_content!, '公钥已复制')}
-                                className="px-2.5 py-1 rounded-lg border border-slate-200 text-slate-700 hover:bg-slate-50 font-medium"
-                              >
-                                复制公钥
-                              </button>
-                            ) : (
-                              <button
-                                type="button"
-                                disabled={inactive}
-                                onClick={() => revealKey(k.id, k.name)}
-                                className="px-2.5 py-1 rounded-lg border border-slate-200 text-slate-700 hover:bg-slate-50 font-medium disabled:opacity-40"
-                              >
-                                查看明文
-                              </button>
-                            )}
-                            <button
-                              type="button"
-                              title="更多操作"
-                              aria-expanded={menuOpen}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setOpenKeyMenuId(menuOpen ? null : k.id);
-                              }}
-                              className={`p-1.5 rounded-lg border transition-colors ${
-                                menuOpen
-                                  ? 'border-blue-300 bg-blue-50 text-blue-600'
-                                  : 'border-slate-200 text-slate-500 hover:bg-slate-50 hover:text-slate-800'
-                              }`}
-                            >
-                              <MoreHorizontal className="w-4 h-4" />
-                            </button>
-                            {menuOpen && (
-                              <div
-                                onClick={(e) => e.stopPropagation()}
-                                className="absolute right-0 top-full mt-1 z-30 w-40 bg-white border border-slate-200 rounded-xl shadow-xl py-1 text-xs text-slate-700"
-                              >
-                                {k.public_content && (
-                                  <button
-                                    type="button"
-                                    disabled={inactive}
-                                    onClick={() => {
-                                      setOpenKeyMenuId(null);
-                                      const matched = servers.find((s) => s.key_id === k.id);
-                                      setCopyAiModal({ key: k, serverId: matched?.id || servers[0]?.id || '', busy: false });
-                                    }}
-                                    className="w-full px-3 py-1.5 text-left hover:bg-slate-100 flex items-center gap-2 disabled:opacity-40"
-                                  >
-                                    <Copy className="w-3.5 h-3.5 text-slate-400" /> 复制给 AI
-                                  </button>
-                                )}
-                                <button
-                                  type="button"
-                                  disabled={inactive}
-                                  onClick={() => {
-                                    setOpenKeyMenuId(null);
-                                    revealKey(k.id, k.name);
-                                  }}
-                                  className="w-full px-3 py-1.5 text-left hover:bg-slate-100 flex items-center gap-2 disabled:opacity-40"
-                                >
-                                  <Eye className="w-3.5 h-3.5 text-slate-400" /> {k.public_content ? '查看私钥' : '查看明文'}
-                                </button>
-                                {k.public_content && (
-                                  <button
-                                    type="button"
-                                    onClick={async () => {
-                                      setOpenKeyMenuId(null);
-                                      try {
-                                        const r = await apiFetch<{ message?: string }>(`/api/v1/keys/${k.id}/cleanup-temp`, { method: 'POST' });
-                                        notify(r.message || '已完成清理');
-                                        loadAll();
-                                      } catch (err: any) {
-                                        notify(err.message || '清理失败');
-                                      }
-                                    }}
-                                    className="w-full px-3 py-1.5 text-left hover:bg-slate-100 flex items-center gap-2"
-                                  >
-                                    <RefreshCw className="w-3.5 h-3.5 text-slate-400" /> 清理临时文件
-                                  </button>
-                                )}
-                                <div className="my-1 border-t border-slate-100" />
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setOpenKeyMenuId(null);
-                                    askConfirm({
-                                      title: `删除托管密钥「${k.name}」`,
-                                      message: '将删除本机托管记录，并自动擦除本机临时目录下对应的 AI 临时私钥文件（不会碰 ~/.ssh 本机密钥；远程公钥仍需在「公钥管理」撤销）。',
-                                      confirmText: '确认删除',
-                                      danger: true,
-                                      onConfirm: async () => {
-                                        try {
-                                          const r = await apiFetch<{ message?: string }>(`/api/v1/keys/${k.id}`, { method: 'DELETE' });
-                                          notify(r.message || `已删除「${k.name}」`);
-                                          loadAll();
-                                        } catch (err: any) {
-                                          notify(err.message || '删除失败');
-                                        }
-                                      },
-                                    });
-                                  }}
-                                  className="w-full px-3 py-1.5 text-left hover:bg-red-50 text-red-600 flex items-center gap-2"
-                                >
-                                  <Trash2 className="w-3.5 h-3.5" /> 删除
-                                </button>
-                              </div>
-                            )}
-                          </div>
+                          <button
+                            type="button"
+                            aria-expanded={menuOpen}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              if (menuOpen) {
+                                setOpenKeyMenu(null);
+                                return;
+                              }
+                              const rect = e.currentTarget.getBoundingClientRect();
+                              const menuW = 148;
+                              const menuH = k.public_content ? 184 : 84;
+                              const x = Math.max(8, Math.min(rect.right - menuW, window.innerWidth - menuW - 8));
+                              const y = rect.bottom + 6 + menuH > window.innerHeight
+                                ? Math.max(8, rect.top - menuH - 6)
+                                : rect.bottom + 6;
+                              setOpenKeyMenu({ key: k, x, y });
+                            }}
+                            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium shrink-0 transition-colors ${
+                              menuOpen
+                                ? 'bg-slate-200/90 text-slate-900'
+                                : 'bg-slate-100 text-slate-700 hover:bg-slate-200/70 hover:text-slate-900'
+                            }`}
+                          >
+                            <span>操作</span>
+                            <ChevronDown className={`w-3.5 h-3.5 text-slate-500 transition-transform duration-150 ${menuOpen ? 'rotate-180' : ''}`} />
+                          </button>
                         </div>
                         );
                       });
@@ -4616,6 +4532,99 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
           {label:'公钥管理',run:()=>showRemote('pubkeys')},
           ...sidebarItems.map(it=>({label:it.label,run:()=>{setActiveTopTab('vaults');setNav(it.key);}}))
         ]}/>}
+      {openKeyMenu && (() => {
+        const k = openKeyMenu.key;
+        const inactive = k.status !== 'active' || Boolean(k.expires_at && Date.parse(k.expires_at) <= Date.now());
+        return (
+          <div
+            onClick={(e) => e.stopPropagation()}
+            style={{ left: openKeyMenu.x, top: openKeyMenu.y }}
+            className="fixed z-50 w-[148px] bg-white border border-slate-200/90 rounded-lg shadow-lg p-1 text-xs text-slate-700"
+          >
+            {k.public_content && (
+              <button
+                type="button"
+                onClick={() => {
+                  setOpenKeyMenu(null);
+                  void copyText(k.public_content!, '公钥已复制');
+                }}
+                className="w-full px-2.5 py-1.5 rounded-md text-left hover:bg-slate-100 flex items-center gap-2"
+              >
+                <KeyRound className="w-3.5 h-3.5 text-slate-400" /> 复制公钥
+              </button>
+            )}
+            {k.public_content && (
+              <button
+                type="button"
+                disabled={inactive}
+                onClick={() => {
+                  setOpenKeyMenu(null);
+                  const matched = servers.find((s) => s.key_id === k.id);
+                  setCopyAiModal({ key: k, serverId: matched?.id || servers[0]?.id || '', busy: false });
+                }}
+                className="w-full px-2.5 py-1.5 rounded-md text-left hover:bg-slate-100 flex items-center gap-2 disabled:opacity-40"
+              >
+                <Copy className="w-3.5 h-3.5 text-slate-400" /> 复制给 AI
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={inactive}
+              onClick={() => {
+                setOpenKeyMenu(null);
+                revealKey(k.id, k.name);
+              }}
+              className="w-full px-2.5 py-1.5 rounded-md text-left hover:bg-slate-100 flex items-center gap-2 disabled:opacity-40"
+            >
+              <Eye className="w-3.5 h-3.5 text-slate-400" /> {k.public_content ? '查看私钥' : '查看明文'}
+            </button>
+            {k.public_content && (
+              <button
+                type="button"
+                onClick={async () => {
+                  setOpenKeyMenu(null);
+                  try {
+                    const r = await apiFetch<{ message?: string }>(`/api/v1/keys/${k.id}/cleanup-temp`, { method: 'POST' });
+                    notify(r.message || '已完成清理');
+                    loadAll();
+                  } catch (err: any) {
+                    notify(err.message || '清理失败');
+                  }
+                }}
+                className="w-full px-2.5 py-1.5 rounded-md text-left hover:bg-slate-100 flex items-center gap-2"
+              >
+                <RefreshCw className="w-3.5 h-3.5 text-slate-400" /> 清理临时文件
+              </button>
+            )}
+            <div className="my-1 border-t border-slate-100" />
+            <button
+              type="button"
+              onClick={() => {
+                setOpenKeyMenu(null);
+                askConfirm({
+                  title: `删除托管密钥「${k.name}」`,
+                  message: '将删除本机托管记录，并自动擦除本机临时目录下对应的 AI 临时私钥文件（不会碰 ~/.ssh 本机密钥；远程公钥仍需在「公钥管理」撤销）。',
+                  confirmText: '确认删除',
+                  danger: true,
+                  onConfirm: async () => {
+                    try {
+                      const r = await apiFetch<{ message?: string }>(`/api/v1/keys/${k.id}`, { method: 'DELETE' });
+                      notify(r.message || `已删除「${k.name}」`);
+                      loadAll();
+                    } catch (err: any) {
+                      notify(err.message || '删除失败');
+                    }
+                  },
+                });
+              }}
+              className="w-full px-2.5 py-1.5 rounded-md text-left hover:bg-red-50 text-red-600 flex items-center gap-2"
+            >
+              <Trash2 className="w-3.5 h-3.5" /> 删除
+            </button>
+          </div>
+        );
+      })()}
+
       {snippetMenu && (
         <div
           onClick={(e) => e.stopPropagation()}
