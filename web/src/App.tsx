@@ -215,6 +215,9 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
   const [toast, setToast] = useState<string | null>(null);
   const [renamingGroup, setRenamingGroup] = useState<{ oldName: string; newName: string } | null>(null);
   const [tabMenu, setTabMenu] = useState<{ tabId: string; x: number; y: number } | null>(null);
+  const [snippetMenu, setSnippetMenu] = useState<{ snippet: SnippetItem; x: number; y: number } | null>(null);
+  const [selectedSnippetCategory, setSelectedSnippetCategory] = useState<string>('all');
+  const [snCategoryOpen, setSnCategoryOpen] = useState(false);
   const restoreWorkspace=(layouts:SessionLayout[])=>{
     const extra=layouts.map((restored):OpenTab=>({id:'layout-'+ ++tabCounter.current,kind:'local-terminal',title:'已恢复的窗格',restored,status:'dormant'}));
     if(!extra.length)return;
@@ -279,6 +282,18 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
   const [localKeys, setLocalKeys] = useState<LocalKeyItem[]>([]);
   const [localKeysRefreshing, setLocalKeysRefreshing] = useState(false);
   const [snippets, setSnippets] = useState<SnippetItem[]>([]);
+  const snippetCategories = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const sn of snippets) {
+      const cat = (sn.category || '常规运维').trim() || '常规运维';
+      counts.set(cat, (counts.get(cat) || 0) + 1);
+    }
+    return Array.from(counts.entries()).sort((a, b) => {
+      if (a[0] === '常规运维') return -1;
+      if (b[0] === '常规运维') return 1;
+      return a[0].localeCompare(b[0], 'zh-CN');
+    });
+  }, [snippets]);
   const [history, setHistory] = useState<HistoryItem[]>([]);
   const [audits, setAudits] = useState<AuditItem[]>([]);
   const [logsSortDesc, setLogsSortDesc] = useState(true);
@@ -363,6 +378,55 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
   const [newKeyNote, setNewKeyNote] = useState('');
   const [exportedFilename, setExportedFilename] = useState('keydeck-backup.kdbak');
   const [revealedSecret, setRevealedSecret] = useState<{ name: string; secret: string } | null>(null);
+  const [copyAiModal, setCopyAiModal] = useState<{ key: KeyItem; serverId: string; busy: boolean } | null>(null);
+
+  async function handleConfirmCopyForAi() {
+    if (!copyAiModal || copyAiModal.busy) return;
+    const { key, serverId } = copyAiModal;
+    setCopyAiModal((prev) => (prev ? { ...prev, busy: true } : null));
+    try {
+      const result = await apiFetch<{ name: string; secret: string }>(`/api/v1/keys/${key.id}/reveal`, {
+        method: 'POST',
+      });
+      const srv = servers.find((s) => s.id === serverId);
+      const safeFile = (key.name.replace(/[^a-zA-Z0-9._-]/g, '_') || 'keydeck_ai') + '.key';
+      const keyPath = `/tmp/${safeFile}`;
+      const expiry = key.expires_at ? new Date(key.expires_at).toLocaleString() : '长期有效';
+      const hostLine = srv ? srv.host : '<服务器IP或域名>';
+      const portLine = srv ? String(srv.port) : '22';
+      const userLine = srv ? srv.username : 'root';
+      const portFlag = portLine === '22' ? '' : ` -p ${portLine}`;
+      const text = [
+        `## SSH 连接信息（KeyDeck 临时密钥）`,
+        srv ? `- 主机名称：${srv.name}` : null,
+        `- 主机地址：${hostLine}`,
+        `- 端口：${portLine}`,
+        `- 用户名：${userLine}`,
+        `- 密钥名称：${key.name}`,
+        `- 本机有效期：${expiry}`,
+        ``,
+        `### 1. 保存临时私钥并设置权限（Linux / macOS）`,
+        '```bash',
+        `cat <<'EOF' > ${keyPath}`,
+        result.secret.trimEnd(),
+        `EOF`,
+        `chmod 600 ${keyPath}`,
+        '```',
+        ``,
+        `### 2. SSH 直连命令`,
+        '```bash',
+        `ssh -i ${keyPath}${portFlag} ${userLine}@${hostLine}`,
+        '```',
+      ]
+        .filter((line) => line !== null)
+        .join('\n');
+      await copyText(text, '已复制 SSH 连接信息（可直接粘贴给 AI，注意使用后在服务器撤销公钥）');
+      setCopyAiModal(null);
+    } catch (e: any) {
+      notify(e.message || '获取私钥失败');
+      setCopyAiModal((prev) => (prev ? { ...prev, busy: false } : null));
+    }
+  }
   useEffect(()=>{
     if(!revealedSecret) return;
     const hide=()=>setRevealedSecret(null);
@@ -748,16 +812,45 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
   const closeTopTab=(id:string,e:React.MouseEvent)=>{e.stopPropagation();closeTabsByScope(id,'current');};
 
   useEffect(() => {
-    if (!tabMenu) return;
-    const dismiss = () => setTabMenu(null);
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setTabMenu(null); };
+    if (!tabMenu && !snippetMenu) return;
+    const dismiss = () => { setTabMenu(null); setSnippetMenu(null); };
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') { setTabMenu(null); setSnippetMenu(null); } };
     window.addEventListener('click', dismiss);
     window.addEventListener('keydown', onKey);
     return () => {
       window.removeEventListener('click', dismiss);
       window.removeEventListener('keydown', onKey);
     };
-  }, [tabMenu]);
+  }, [tabMenu, snippetMenu]);
+
+  const openEditSnippet = (sn: SnippetItem) => {
+    setEditingSnippetId(sn.id);
+    setSnName(sn.name);
+    setSnCommand(sn.command);
+    setSnCategory(sn.category || '常规运维');
+    setSnRisk(sn.risk_level === 'danger' ? 'danger' : 'safe');
+    setSnDesc(sn.description || '');
+    setShowSnippetModal(true);
+  };
+
+  const confirmDeleteSnippet = (sn: SnippetItem) => {
+    askConfirm({
+      title: `删除命令「${sn.name}」`,
+      message: '确定删除这条常用命令模板吗？',
+      confirmText: '确认删除',
+      danger: true,
+      onConfirm: async () => {
+        try {
+          await apiFetch(`/api/v1/snippets/${sn.id}`, { method: 'DELETE' });
+          setShowSnippetModal(false);
+          notify('已删除命令');
+          loadAll();
+        } catch (err: any) {
+          notify(err.message || '删除失败');
+        }
+      },
+    });
+  };
 
   const toggleFileLock = async () => {
     if (!activeFile) return notify('请先选择一个文件');
@@ -2887,9 +2980,22 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
                             {k.note && <div className="text-[11px] text-slate-500 mt-0.5 truncate">备注：{k.note}</div>}
                           </div>
                           <div className="flex items-center gap-2.5 shrink-0">
-                            <div className="flex flex-col gap-2 items-end">
-                            {k.public_content && <button className="text-blue-600" onClick={()=>copyText(k.public_content!,'公钥已复制')}>复制公钥</button>}
-                            <button className="text-slate-600 disabled:opacity-50" disabled={k.status!=='active' || Boolean(k.expires_at && Date.parse(k.expires_at)<=Date.now())}
+                            <div className="flex flex-col gap-1.5 items-end">
+                            {k.public_content && <button className="text-blue-600 hover:underline" onClick={()=>copyText(k.public_content!,'公钥已复制')}>复制公钥</button>}
+                            {k.public_content && (
+                              <button
+                                type="button"
+                                className="text-indigo-600 hover:underline disabled:opacity-50"
+                                disabled={k.status !== 'active' || Boolean(k.expires_at && Date.parse(k.expires_at) <= Date.now())}
+                                onClick={() => {
+                                  const matched = servers.find((s) => s.key_id === k.id);
+                                  setCopyAiModal({ key: k, serverId: matched?.id || servers[0]?.id || '', busy: false });
+                                }}
+                              >
+                                复制给 AI
+                              </button>
+                            )}
+                            <button className="text-slate-600 hover:underline disabled:opacity-50" disabled={k.status!=='active' || Boolean(k.expires_at && Date.parse(k.expires_at)<=Date.now())}
                               onClick={()=>revealKey(k.id,k.name)}>{k.public_content?'查看私钥':'查看明文'}</button>
                           </div>
                           <button
@@ -3041,27 +3147,26 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
                   setEditingSnippetId(null);
                   setSnName('');
                   setSnCommand('');
-                  setSnCategory('常规运维');
+                  setSnCategory(selectedSnippetCategory !== 'all' ? selectedSnippetCategory : '常规运维');
+                  setSnCategoryOpen(false);
                   setSnRisk('safe');
                   setSnDesc('');
                   setShowSnippetModal(true);
                 };
-                const openEditSnippet = (sn: SnippetItem) => {
-                  setEditingSnippetId(sn.id);
-                  setSnName(sn.name);
-                  setSnCommand(sn.command);
-                  setSnCategory(sn.category || '常规运维');
-                  setSnRisk(sn.risk_level === 'danger' ? 'danger' : 'safe');
-                  setSnDesc(sn.description || '');
-                  setShowSnippetModal(true);
-                };
+                const activeCat =
+                  selectedSnippetCategory === 'all' ||
+                  snippetCategories.some(([c]) => c === selectedSnippetCategory)
+                    ? selectedSnippetCategory
+                    : 'all';
                 const filteredSnippets = snippets.filter((sn) => {
+                  const cat = (sn.category || '常规运维').trim() || '常规运维';
+                  if (activeCat !== 'all' && cat !== activeCat) return false;
                   const q = snippetQuery.trim().toLowerCase();
                   if (!q) return true;
                   return (
                     sn.name.toLowerCase().includes(q) ||
                     sn.command.toLowerCase().includes(q) ||
-                    (sn.category || '').toLowerCase().includes(q)
+                    cat.toLowerCase().includes(q)
                   );
                 });
 
@@ -3116,7 +3221,38 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
 
                     <div className="flex-1 overflow-y-auto p-6 space-y-6">
                       <div className="space-y-3">
-                        <div className="text-xs font-semibold text-slate-700">常用命令</div>
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="text-xs font-semibold text-slate-700">常用命令</div>
+                          {snippetCategories.length > 0 && (
+                            <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                              <button
+                                type="button"
+                                onClick={() => setSelectedSnippetCategory('all')}
+                                className={`px-2.5 py-1 rounded-lg transition-colors ${
+                                  activeCat === 'all'
+                                    ? 'bg-[#0F1E30] text-white font-medium'
+                                    : 'bg-white border border-slate-200 text-slate-600 hover:bg-slate-50'
+                                }`}
+                              >
+                                全部 <span className="opacity-70">{snippets.length}</span>
+                              </button>
+                              {snippetCategories.map(([cat, count]) => (
+                                <button
+                                  key={cat}
+                                  type="button"
+                                  onClick={() => setSelectedSnippetCategory(cat)}
+                                  className={`px-2.5 py-1 rounded-lg transition-colors ${
+                                    activeCat === cat
+                                      ? 'bg-[#0F1E30] text-white font-medium'
+                                      : 'bg-white border border-slate-200 text-slate-600 hover:bg-slate-50'
+                                  }`}
+                                >
+                                  {cat} <span className="opacity-70">{count}</span>
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </div>
                         {filteredSnippets.length === 0 ? (
                           <div className="bg-white border border-dashed border-slate-300 rounded-xl p-8 text-center text-xs text-slate-400">
                             暂无匹配的命令。点击左上角「+ 新建命令」创建。
@@ -3127,7 +3263,11 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
                               <div
                                 key={sn.id}
                                 onClick={() => copyText(sn.command, `已复制「${sn.name}」`)}
-                                title={`${sn.command}\n点击复制命令`}
+                                onContextMenu={(e) => {
+                                  e.preventDefault();
+                                  setSnippetMenu({ snippet: sn, x: e.clientX, y: e.clientY });
+                                }}
+                                title={`${sn.command}\n左键复制 · 右键菜单`}
                                 className="group flex items-center gap-3 p-3 rounded-xl bg-white border border-slate-200 hover:border-slate-300 cursor-pointer transition"
                               >
                                 <div className="w-9 h-9 rounded-lg bg-[#0B3D91] text-white flex items-center justify-center shrink-0">
@@ -3164,7 +3304,14 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
                         ) : (
                           <div className="bg-white border border-slate-200 rounded-xl overflow-hidden divide-y divide-slate-100 text-xs">
                             {filteredSnippets.map((sn) => (
-                              <div key={sn.id} className="px-4 py-2.5 flex items-center justify-between gap-3 hover:bg-slate-50">
+                              <div
+                                key={sn.id}
+                                onContextMenu={(e) => {
+                                  e.preventDefault();
+                                  setSnippetMenu({ snippet: sn, x: e.clientX, y: e.clientY });
+                                }}
+                                className="px-4 py-2.5 flex items-center justify-between gap-3 hover:bg-slate-50"
+                              >
                                 <div className="flex items-center gap-3 min-w-0 flex-1">
                                   <div className="w-7 h-7 rounded-md bg-[#0B3D91] text-white flex items-center justify-center shrink-0">
                                     <Braces className="w-3.5 h-3.5" />
@@ -3876,9 +4023,40 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
               <textarea rows={4} value={snCommand} onChange={(e) => setSnCommand(e.target.value)} required placeholder="cd /www/wwwroot/app && git pull" className="w-full mono px-3 py-2 rounded-lg border border-slate-200" />
             </div>
             <div className="grid grid-cols-2 gap-2">
-              <div className="space-y-1">
+              <div className="space-y-1 relative">
                 <label className="text-slate-500">分类</label>
-                <input value={snCategory} onChange={(e) => setSnCategory(e.target.value)} placeholder="常规运维" className="w-full px-3 py-2 rounded-lg border border-slate-200" />
+                <input
+                  value={snCategory}
+                  onFocus={() => setSnCategoryOpen(true)}
+                  onBlur={() => setTimeout(() => setSnCategoryOpen(false), 150)}
+                  onChange={(e) => {
+                    setSnCategory(e.target.value);
+                    setSnCategoryOpen(true);
+                  }}
+                  placeholder="输入或选择分类"
+                  className="w-full px-3 py-2 rounded-lg border border-slate-200 focus:border-[#1A85FF] outline-none"
+                />
+                {snCategoryOpen && snippetCategories.length > 0 && (
+                  <div className="absolute left-0 right-0 top-full mt-1 z-30 bg-white border border-slate-200 rounded-xl shadow-lg py-1 max-h-40 overflow-y-auto">
+                    {snippetCategories.map(([cat, count]) => (
+                      <button
+                        key={cat}
+                        type="button"
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          setSnCategory(cat);
+                          setSnCategoryOpen(false);
+                        }}
+                        className={`w-full px-3 py-1.5 text-left flex items-center justify-between hover:bg-slate-50 ${
+                          snCategory.trim() === cat ? 'text-[#1A85FF] font-medium bg-blue-50/50' : 'text-slate-700'
+                        }`}
+                      >
+                        <span className="truncate">{cat}</span>
+                        <span className="text-[11px] text-slate-400">{count}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
               <div className="space-y-1">
                 <label className="text-slate-500">风险等级</label>
@@ -4211,6 +4389,63 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
           {label:'公钥管理',run:()=>showRemote('pubkeys')},
           ...sidebarItems.map(it=>({label:it.label,run:()=>{setActiveTopTab('vaults');setNav(it.key);}}))
         ]}/>}
+      {snippetMenu && (
+        <div
+          onClick={(e) => e.stopPropagation()}
+          style={{
+            left: Math.min(snippetMenu.x, window.innerWidth - 160),
+            top: Math.min(snippetMenu.y, window.innerHeight - 170),
+          }}
+          className="fixed z-50 w-36 bg-white border border-slate-200 rounded-xl shadow-xl py-1 text-xs text-slate-700"
+        >
+          <button
+            type="button"
+            onClick={() => {
+              const sn = snippetMenu.snippet;
+              setSnippetMenu(null);
+              void copyText(sn.command, `已复制「${sn.name}」`);
+            }}
+            className="w-full px-3 py-1.5 text-left hover:bg-slate-100 flex items-center gap-2"
+          >
+            <Copy className="w-3.5 h-3.5 text-slate-400" /> 复制命令
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              const sn = snippetMenu.snippet;
+              setSnippetMenu(null);
+              setRunSnippetTarget(sn);
+            }}
+            className="w-full px-3 py-1.5 text-left hover:bg-slate-100 flex items-center gap-2"
+          >
+            <Play className="w-3.5 h-3.5 text-slate-400" /> 选择主机运行
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              const sn = snippetMenu.snippet;
+              setSnippetMenu(null);
+              openEditSnippet(sn);
+            }}
+            className="w-full px-3 py-1.5 text-left hover:bg-slate-100 flex items-center gap-2"
+          >
+            <Pencil className="w-3.5 h-3.5 text-slate-400" /> 编辑
+          </button>
+          <div className="my-1 border-t border-slate-100" />
+          <button
+            type="button"
+            onClick={() => {
+              const sn = snippetMenu.snippet;
+              setSnippetMenu(null);
+              confirmDeleteSnippet(sn);
+            }}
+            className="w-full px-3 py-1.5 text-left hover:bg-red-50 text-red-600 flex items-center gap-2"
+          >
+            <Trash2 className="w-3.5 h-3.5" /> 删除
+          </button>
+        </div>
+      )}
+
       {tabMenu && (() => {
         const idx = openTabs.findIndex((t) => t.id === tabMenu.tabId);
         const hasLeft = idx > 0;
@@ -4313,6 +4548,54 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
             <div className="px-4 py-3 border-t border-slate-200 flex justify-end gap-2 text-xs">
               <button onClick={() => setDiffText(null)} className="px-3 py-1.5 rounded-lg border border-slate-200">取消</button>
               <button onClick={confirmSaveFile} className="px-3.5 py-1.5 rounded-lg bg-[#1A85FF] text-white font-medium">确认备份并保存</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {copyAiModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40">
+          <div className="w-full max-w-md bg-white rounded-xl p-5 space-y-4 shadow-xl text-xs">
+            <div className="flex justify-between items-center">
+              <span className="text-sm font-semibold text-slate-900">复制 SSH 连接信息给 AI</span>
+              <button
+                type="button"
+                disabled={copyAiModal.busy}
+                onClick={() => setCopyAiModal(null)}
+                className="text-slate-400 hover:text-slate-600"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="rounded-lg bg-amber-50 border border-amber-200/80 px-3 py-2 text-amber-900 leading-5">
+              将解密「<strong>{copyAiModal.key.name}</strong>」的私钥并拼装连接说明复制到剪贴板。请确认已将该公钥推送到目标服务器，用完后记得在「公钥管理」撤销。
+            </div>
+            <div className="space-y-1.5">
+              <label className="block text-slate-600 font-medium">选择目标主机</label>
+              <ServerPicker
+                servers={servers}
+                value={copyAiModal.serverId}
+                onChange={(id) => setCopyAiModal((prev) => (prev ? { ...prev, serverId: id } : null))}
+                hostColor={hostColor}
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={copyAiModal.busy}
+                onClick={() => setCopyAiModal(null)}
+                className="px-3 py-1.5 rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-50"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={copyAiModal.busy}
+                onClick={() => void handleConfirmCopyForAi()}
+                className="px-3.5 py-1.5 rounded-lg bg-[#1A85FF] hover:bg-[#1474E6] text-white font-medium disabled:opacity-50"
+              >
+                {copyAiModal.busy ? '复制中…' : '确认并复制给 AI'}
+              </button>
             </div>
           </div>
         </div>
