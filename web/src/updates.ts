@@ -22,7 +22,31 @@ export function newerRelease(current: string, release: {
   return null;
 }
 
-export async function checkRelease(current: string, signal: AbortSignal) {
+export function newerReleaseFromChecksums(current: string, text: string) {
+  const match = text.match(/\bKeyDeck-(v(?:0|[1-9]\d{0,4})\.(?:0|[1-9]\d{0,4})\.(?:0|[1-9]\d{0,4}))-windows-x64-setup\.exe\b/);
+  if (!match) throw new Error('未找到可识别的正式版本');
+  const tag = match[1];
+  return newerRelease(current, {
+    tag_name: tag,
+    assets: [{ name: 'KeyDeck-' + tag + '-windows-x64-setup.exe' }],
+  });
+}
+
+export async function checkRelease(
+  current: string,
+  signal: AbortSignal,
+  fetchChecksums?: () => Promise<string>,
+) {
+  if (fetchChecksums) {
+    try {
+      const checksums = await fetchChecksums();
+      if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+      return newerReleaseFromChecksums(current, checksums);
+    } catch (err) {
+      if (signal.aborted) throw err;
+      // Fallback to GitHub REST API below
+    }
+  }
   const response = await fetch('https://api.github.com/repos/EchoRiver/keyDeck/releases/latest', {
     signal, credentials: 'omit', referrerPolicy: 'no-referrer', cache: 'no-store',
   });

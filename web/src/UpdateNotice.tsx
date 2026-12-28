@@ -24,7 +24,9 @@ export default function UpdateNotice() {
     setMessage('');
     const timer = window.setTimeout(() => request.abort(), 10000);
     try {
-      const tag = await checkRelease(version, request.signal);
+      const tag = await checkRelease(version, request.signal, () =>
+        invoke<string>('fetch_latest_release_checksums'),
+      );
       setNext(tag);
       setMessage(tag ? '' : '已是最新版本');
       localStorage.setItem('kd.updates.checked.' + version, String(Date.now()));

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { newerRelease, checkRelease } from '../src/updates.ts';
+import { newerRelease, newerReleaseFromChecksums, checkRelease } from '../src/updates.ts';
 
 const item = tag => ({ tag_name: tag, assets: [{name:'KeyDeck-' + tag + '-windows-x64-setup.exe'}] });
 
@@ -25,4 +25,13 @@ test('check only public release metadata, handle rate limits and missing release
     fetch.mock.mockImplementation(async () => new Response(null,{status}));
     await assert.rejects(checkRelease('1.0.0',signal));
   }
+});
+test('prefer release checksums feed to bypass GitHub API rate limits', async t => {
+  const fetch = t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 403 }));
+  const signal = new AbortController().signal;
+  const sums = '8c42ff90  KeyDeck-v0.1.2-windows-x64-setup.exe\na2296cf0  KeyDeck-v0.1.2-windows-x64.exe\n';
+  assert.equal(newerReleaseFromChecksums('0.1.1', sums), 'v0.1.2');
+  assert.equal(newerReleaseFromChecksums('0.1.2', sums), null);
+  assert.equal(await checkRelease('0.1.1', signal, async () => sums), 'v0.1.2');
+  assert.equal(fetch.mock.callCount(), 0);
 });
