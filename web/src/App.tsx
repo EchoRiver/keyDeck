@@ -454,6 +454,9 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
   const [genLocalName, setGenLocalName] = useState('');
   const [genLocalAlgo, setGenLocalAlgo] = useState('ed25519');
   const [genLocalComment, setGenLocalComment] = useState('');
+  const [managedKeyQuery, setManagedKeyQuery] = useState('');
+  const [localKeyQuery, setLocalKeyQuery] = useState('');
+  const [localKeyFilter, setLocalKeyFilter] = useState<'all' | 'used' | 'unused'>('all');
 
   // Host detail tab state
   const [hostSubTab, setHostSubTab] = useState<'overview' | 'files' | 'snippets' | 'keys' | 'policy'>('overview');
@@ -2996,8 +2999,48 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
                         className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200"
                       />
                     </form>
-                    <div className="divide-y divide-slate-100 text-xs">
-                      {keys.map((k) => {
+                    {keys.length > 0 && (
+                      <div className="flex items-center gap-2 text-xs">
+                        <div className="relative flex-1 min-w-0">
+                          <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                          <input
+                            value={managedKeyQuery}
+                            onChange={(e) => setManagedKeyQuery(e.target.value)}
+                            placeholder="搜索名称、类型、指纹或备注..."
+                            className="w-full pl-8 pr-7 py-1.5 rounded-lg bg-slate-50 border border-slate-200 focus:bg-white focus:border-[#1A85FF] outline-none"
+                          />
+                          {managedKeyQuery && (
+                            <button
+                              type="button"
+                              onClick={() => setManagedKeyQuery('')}
+                              className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
+                        <span className="text-slate-400 shrink-0">{keys.length} 把</span>
+                      </div>
+                    )}
+                    <div className="divide-y divide-slate-100 text-xs max-h-[480px] overflow-y-auto pr-1">
+                      {(() => {
+                        const q = managedKeyQuery.trim().toLowerCase();
+                        const shownKeys = q
+                          ? keys.filter((k) =>
+                              [k.name, k.key_type, k.fingerprint, k.masked_preview, k.note]
+                                .join(' ')
+                                .toLowerCase()
+                                .includes(q)
+                            )
+                          : keys;
+                        if (!shownKeys.length) {
+                          return (
+                            <div className="py-8 text-center text-slate-400">
+                              {keys.length ? '没有匹配的托管密钥' : '暂无托管密钥'}
+                            </div>
+                          );
+                        }
+                        return shownKeys.map((k) => {
                         const inactive = k.status !== 'active' || Boolean(k.expires_at && Date.parse(k.expires_at) <= Date.now());
                         const menuOpen = openKeyMenuId === k.id;
                         return (
@@ -3124,7 +3167,8 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
                           </div>
                         </div>
                         );
-                      })}
+                      });
+                      })()}
                     </div>
                   </div>
 
@@ -3210,13 +3254,88 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
                         ))}
                       </div>
                     </form>
-                    <div className="divide-y divide-slate-100 text-xs">
-                      {localKeys.map((lk) => {
-                        const fullPath = joinLocalKeyPath(localKeysDir, lk.name).toLowerCase();
-                        const usedBy = servers.filter(
-                          (s) => s.identity_file_path && s.identity_file_path.toLowerCase() === fullPath
-                        );
-                        return (
+                    {localKeys.length > 0 && (() => {
+                      const usedCount = localKeys.filter((lk) => {
+                        const fp = joinLocalKeyPath(localKeysDir, lk.name).toLowerCase();
+                        return servers.some((s) => s.identity_file_path && s.identity_file_path.toLowerCase() === fp);
+                      }).length;
+                      const unusedCount = localKeys.length - usedCount;
+                      return (
+                        <div className="flex flex-wrap items-center gap-2 text-xs">
+                          <div className="relative flex-1 min-w-[160px]">
+                            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                            <input
+                              value={localKeyQuery}
+                              onChange={(e) => setLocalKeyQuery(e.target.value)}
+                              placeholder="搜索密钥名、指纹、主机名或 IP..."
+                              className="w-full pl-8 pr-7 py-1.5 rounded-lg bg-slate-50 border border-slate-200 focus:bg-white focus:border-[#1A85FF] outline-none"
+                            />
+                            {localKeyQuery && (
+                              <button
+                                type="button"
+                                onClick={() => setLocalKeyQuery('')}
+                                className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
+                              >
+                                <X className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </div>
+                          <div className="inline-flex items-center bg-slate-100 rounded-lg p-0.5 text-[11px] shrink-0">
+                            {([
+                              ['all', `全部 ${localKeys.length}`],
+                              ['used', `已关联 ${usedCount}`],
+                              ['unused', `未关联 ${unusedCount}`],
+                            ] as const).map(([val, label]) => (
+                              <button
+                                key={val}
+                                type="button"
+                                onClick={() => setLocalKeyFilter(val)}
+                                className={`px-2 py-1 rounded-md transition-colors ${
+                                  localKeyFilter === val
+                                    ? 'bg-white text-slate-900 font-medium shadow-sm'
+                                    : 'text-slate-500 hover:text-slate-800'
+                                }`}
+                              >
+                                {label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      );
+                    })()}
+                    <div className="divide-y divide-slate-100 text-xs max-h-[480px] overflow-y-auto pr-1">
+                      {(() => {
+                        const q = localKeyQuery.trim().toLowerCase();
+                        const rows = localKeys
+                          .map((lk) => {
+                            const fullPath = joinLocalKeyPath(localKeysDir, lk.name).toLowerCase();
+                            const usedBy = servers.filter(
+                              (s) => s.identity_file_path && s.identity_file_path.toLowerCase() === fullPath
+                            );
+                            return { lk, usedBy };
+                          })
+                          .filter(({ lk, usedBy }) => {
+                            if (localKeyFilter === 'used' && usedBy.length === 0) return false;
+                            if (localKeyFilter === 'unused' && usedBy.length > 0) return false;
+                            if (!q) return true;
+                            return [
+                              lk.name,
+                              lk.fingerprint || '',
+                              lk.comment || '',
+                              ...usedBy.map((s) => `${s.name} ${s.host}`),
+                            ]
+                              .join(' ')
+                              .toLowerCase()
+                              .includes(q);
+                          });
+                        if (!rows.length) {
+                          return (
+                            <div className="py-8 text-center text-slate-400">
+                              {localKeys.length ? '没有匹配的本机密钥' : '未扫描到本机密钥'}
+                            </div>
+                          );
+                        }
+                        return rows.map(({ lk, usedBy }) => (
                         <div key={lk.name} className="py-2.5 flex justify-between gap-2">
                           <div className="min-w-0">
                             <div className="mono font-medium text-slate-900 truncate">{lk.name}</div>
@@ -3228,16 +3347,21 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
                             )}
                           </div>
                           {lk.has_private && !keys.some(k=>k.fingerprint===lk.fingerprint && !!lk.fingerprint) &&
-                          <button className="text-blue-600 shrink-0" onClick={()=>askConfirm({title:'导入托管密钥',
-                            message:'将 '+lk.name+' 加密存入本机密钥库，原文件保持不变。仅支持未设置口令的 Ed25519 私钥。',
-                            confirmText:'导入',onConfirm:async()=>{
+                          <button
+                            type="button"
+                            title="复制一份并加密存入左侧「托管密钥」，不会改动或覆盖原文件"
+                            className="text-blue-600 hover:underline shrink-0"
+                            onClick={()=>askConfirm({title:'存入密钥库（不影响原文件）',
+                            message:'将把 '+lk.name+' 复制一份并加密存入左侧「托管密钥」，便于使用「复制给 AI」、统一备注与托管认证。本机 ~/.ssh 原文件保持不变，也不会覆盖已有密钥。仅支持未设置口令的 Ed25519 私钥。',
+                            confirmText:'确认存入',onConfirm:async()=>{
                               try { await apiFetch('/api/v1/local-keys/import',{method:'POST',body:JSON.stringify({name:lk.name})});
-                                notify('密钥已导入');void loadAll(); }
+                                notify('已加密存入左侧托管密钥库');void loadAll(); }
                               catch(e:any){notify(e.message);}
-                            }})}>导入托管</button>}
+                            }})}>存入密钥库</button>}
                           {lk.public_content && <button onClick={() => copyText(lk.public_content!, '已复制公钥')} className="text-[#1A85FF] shrink-0">复制公钥</button>}
                         </div>
-                      );})}
+                      ));
+                      })()}
                     </div>
                   </div>
                 </div>
