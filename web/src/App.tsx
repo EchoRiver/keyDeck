@@ -34,6 +34,7 @@ import {
 } from 'lucide-react';
 import { Network, PanelsTopLeft } from 'lucide-react';
 import UpdateNotice from './UpdateNotice';
+import KeyAudit, { auditNote } from './KeyAudit';
 import { PortForwards } from './PortForwards';
 import { SftpManager } from './SftpManager';
 import { RunCommand } from './RunCommand';
@@ -129,6 +130,7 @@ const AUDIT_ACTION_LABELS: Record<string, string> = {
   'server.import_ssh_config': '导入 SSH Config',
   'server.deploy_key': '推送公钥',
   'server.revoke_key': '撤销公钥',
+  'server.key_audit': '读取公钥登录日志',
   'server.key_generate': '生成远端密钥',
   'server.account_key_generate': '为账号生成密钥',
   'server.remote_upload': '上传远端文件',
@@ -2161,11 +2163,12 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
                   }
                 };
 
+                const auditScope = JSON.stringify([user.id,activeHost.id,activeHost.username,activeHost.host,activeHost.port]);
                 const handleRevokeRemoteKey = (entry: any) => {
                   const label = entry.comment || entry.name || entry.fingerprint;
                   askConfirm({
                     title: `撤销服务器公钥`,
-                    message: `从「${activeHost.name}」的 authorized_keys 移除「${label}」？（原文件备份至 .keydeck.bak）`,
+                    message: `从 ${endpoint(activeHost)} 移除「${label}」？\n${entry.fingerprint}\n归属备注：${auditNote(auditScope,entry.fingerprint)||'尚未确认'}\n\n请先验证备用登录方式，核对部署和备份任务。缺少登录记录不能证明密钥已停用。撤销不会断开已有会话。原文件备份至 .keydeck.bak。`,
                     confirmText: '确认撤销',
                     danger: true,
                     onConfirm: async () => {
@@ -2202,6 +2205,8 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
 
                 return (
                   <div className="space-y-4 text-xs">
+                      <KeyAudit key={auditScope} scope={auditScope} server={activeHost}
+                        entries={remoteKeysData?.authorized_keys || []} ask={askConfirm}/>
                     {/* 线上账号扫描 & 按账号生成密钥 */}
                     <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
                       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -2509,6 +2514,7 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
                         </button>
                       </div>
 
+
                       {(() => {
                         const expiredEntries = (remoteKeysData?.authorized_keys || []).filter((k: any) => {
                           if (!k.raw_line) return false;
@@ -2542,7 +2548,7 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
                                   onClick={() => {
                                     askConfirm({
                                       title: `一键撤销 ${expiredEntries.length} 条过期公钥`,
-                                      message: `移除「${activeHost.name}」上全部 ${expiredEntries.length} 条过期公钥？（原文件备份至 .keydeck.bak）`,
+                                      message: `移除「${activeHost.name}」上全部 ${expiredEntries.length} 条过期公钥？请先确认备用登录方式，逐项核对部署和备份任务。撤销不会断开已有会话。每次操作都会覆盖上一次 .keydeck.bak 备份。`,
                                       confirmText: '确认撤销全部',
                                       danger: true,
                                       onConfirm: async () => {
@@ -2780,7 +2786,7 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
           <>
             <aside className={(collapsed?'w-16':'w-48')+' shrink-0 bg-white border-r border-slate-200 px-3 py-4 flex flex-col gap-1'}>
             <div className="flex gap-2.5 items-center px-2 mb-5 text-base font-semibold tracking-tight">
-              <Terminal size={25} className="bg-blue-600 p-1 text-white rounded-md shrink-0"/>{!collapsed && 'KeyDeck'}
+              <img src="/logo.png" alt="KeyDeck" className="w-7 h-7 rounded-lg shrink-0" />{!collapsed && 'KeyDeck'}
             </div>
             {sidebarItems.map(it => (
               <button key={it.key} title={it.label} onClick={()=>{setNav(it.key); if(it.key==='logs') void loadAll();}}

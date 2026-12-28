@@ -3,6 +3,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 import json
 import os
+import time
 from playwright.sync_api import sync_playwright, expect
 
 DIST = Path(__file__).resolve().parent.parent / 'dist'
@@ -39,6 +40,14 @@ def serve(route):
             data = {'policy':{'auth_mode':'both','port':2222,'permit_root_login':'no'}}
         if path.endswith('/keys') and not uri.query:
             data = {'authorized_keys':[],'managed_keys':[]}
+        if path.endswith('/key-audit'):
+            assert request.method == 'POST'
+            assert request.post_data_json['expected_target']=='ops@192.0.2.2:2222'
+            data = dict(lines=2,limited=False,unmatched=0,keys={'SHA256:'+'A'*43:dict(
+                last=int(time.time())-40*86400,count=2,address='192.0.2.87',sources={'192.0.2.87':2})})
+        if path.endswith('/keys') and uri.query=='live=1':
+            data = dict(authorized_keys=[dict(name='automation',status='active',algorithm='ssh-ed25519',
+                fingerprint='SHA256:'+'A'*43,raw_line='mock')],managed_keys=[])
         if path == 'servers/1/host-keys':
             data = dict(host=hosts[0]['host'],port=2222,incomplete=False,records=[
                 dict(marker='host', algorithm='ssh-ed25519', fingerprint=sample),
@@ -240,6 +249,41 @@ with sync_playwright() as pw:
     expect(page.get_by_text('ops@192.0.2.2:2222',exact=True).last).to_be_visible()
     button('公钥管理').click()
     shot('pubkeys')
+    page.get_by_text('公钥安全审计',exact=True).click()
+    button('读取登录日志').click()
+    button('取消').click()
+    assert not any(p.endswith('/key-audit') for p in requests)
+    button('读取登录日志').click()
+    button('确认读取').click()
+    expect(page.get_by_text('最近一次可见记录距今至少 30 天',exact=False)).to_be_visible()
+    assert requests.count('servers/2/key-audit') == 1
+    button('实时扫描服务器').click()
+    expect(button('撤销')).to_be_visible()
+    page.get_by_label('归属备注').fill('定时备份')
+    button('保存备注').click()
+    expect(page.get_by_text('已保存到本机',exact=True)).to_be_visible()
+    page.get_by_label('筛选审计记录').fill('192.0.2.87')
+    page.get_by_text('来源 IP（1）').click()
+    expect(page.get_by_text('192.0.2.87 · 2 次')).to_be_visible()
+    page.get_by_text('公钥安全审计',exact=True).evaluate("el=>el.scrollIntoView({block:'start'})")
+    shot('key-audit')
+    button('撤销').click()
+    expect(page.get_by_text('归属备注：定时备份',exact=False)).to_be_visible()
+    button('取消').click()
+    assert not any(p.endswith('/revoke-key') for p in requests)
+    page.get_by_text('公钥安全审计',exact=True).click()
+    for old, new, note in [('API Worker','API Gateway',''), ('API Gateway','API Worker','定时备份')]:
+        page.get_by_role('banner').get_by_text('远程文件').click()
+        button('切换目标主机 '+old).click()
+        page.get_by_placeholder('按名称、账号、地址或分组筛选').fill(new)
+        page.get_by_text(new,exact=True).last.click()
+        button('公钥管理').click()
+        button('实时扫描服务器').click()
+        page.get_by_text('公钥安全审计',exact=True).click()
+        expect(page.get_by_label('归属备注')).to_have_value(note)
+        expect(page.get_by_text('尚无审计结果',exact=True)).to_be_visible()
+        page.get_by_text('公钥安全审计',exact=True).click()
+    assert requests.count('servers/2/key-audit') == 1 and 'servers/1/key-audit' not in requests
     button('手动粘贴公钥').click()
     key = page.get_by_placeholder('ssh-ed25519 AAAAC3')
     key.fill('-----BEGIN FAKE PRIVATE KEY-----')

@@ -95,6 +95,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/quick-terminal/ws", get(crate::terminal::quick_terminal_ws))
         .route("/api/v1/local-terminal/ws", get(crate::terminal::local_terminal_ws))
         .route("/api/v1/servers/:id/keys", get(scan_remote_keys))
+        .route("/api/v1/servers/:id/key-audit", post(key_audit::read))
         .route("/api/v1/servers/:id/keys/generate", post(generate_remote_key))
         .route("/api/v1/servers/:id/deploy-key", post(deploy_key_to_server))
         .route("/api/v1/servers/:id/revoke-key", post(revoke_key_from_server))
@@ -1538,6 +1539,8 @@ struct ScanKeysQuery {
     live: Option<String>,
 }
 
+mod key_audit;
+
 async fn scan_remote_keys(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1619,14 +1622,17 @@ async fn scan_remote_keys(
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let (fp, comment, algo, is_valid_key) = match ssh_key::PublicKey::from_openssh(line) {
-            Ok(pk) => (
-                pk.fingerprint(ssh_key::HashAlg::Sha256).to_string(),
-                if pk.comment().is_empty() { None } else { Some(pk.comment().to_string()) },
-                pk.algorithm().to_string(),
-                true,
-            ),
-            Err(_) => (
+        let (fp, comment, algo, is_valid_key) = match ssh_key::AuthorizedKeys::new(line).next() {
+            Some(Ok(entry)) => {
+                let pk = entry.public_key();
+                (
+                    pk.fingerprint(ssh_key::HashAlg::Sha256).to_string(),
+                    if pk.comment().is_empty() { None } else { Some(pk.comment().to_string()) },
+                    pk.algorithm().to_string(),
+                    true,
+                )
+            },
+            _ => (
                 format!("SHA256:{}", &sha256_hex(line.as_bytes())[..16]),
                 None,
                 "非标准行".to_string(),
@@ -1634,7 +1640,8 @@ async fn scan_remote_keys(
             ),
         };
         let preview = if line.len() > 48 {
-            format!("{}...{}", &line[..28], &line[line.len() - 16..])
+            let suffix = line.char_indices().rev().nth(15).map_or(0, |(i,_)| i);
+            format!("{}...{}", line.chars().take(28).collect::<String>(), &line[suffix..])
         } else {
             line.to_string()
         };
