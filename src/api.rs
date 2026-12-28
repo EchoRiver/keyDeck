@@ -1486,6 +1486,23 @@ pub(crate) async fn run_ssh_with_status(
     remote_cmd: &str,
     stdin_bytes: Option<&[u8]>,
 ) -> Result<(i32, String, String), String> {
+    run_ssh_with_status_timeout(
+        state,
+        server,
+        remote_cmd,
+        stdin_bytes,
+        std::time::Duration::from_secs(30),
+    )
+    .await
+}
+
+pub(crate) async fn run_ssh_with_status_timeout(
+    state: &AppState,
+    server: &ServerView,
+    remote_cmd: &str,
+    stdin_bytes: Option<&[u8]>,
+    timeout: std::time::Duration,
+) -> Result<(i32, String, String), String> {
     use std::process::Stdio;
     use tokio::io::AsyncWriteExt;
 
@@ -1506,8 +1523,9 @@ pub(crate) async fn run_ssh_with_status(
     let output = child.stdout.take().ok_or("无法读取 SSH 标准输出")?;
     let error = child.stderr.take().ok_or("无法读取 SSH 错误输出")?;
 
+    let secs = timeout.as_secs();
     // Drain both pipes while writing. Never retry a command based on terminal text.
-    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+    tokio::time::timeout(timeout, async {
         let send = async {
             let result = match (input, stdin_bytes) {
                 (Some(mut pipe), Some(bytes)) => pipe.write_all(bytes).await,
@@ -1530,7 +1548,7 @@ pub(crate) async fn run_ssh_with_status(
             }
         }
         Ok((code, String::from_utf8_lossy(&stdout).into_owned(), detail))
-    }).await.map_err(|_| "SSH 执行超时（30 秒），请核实远端状态后再决定是否重试".to_string())?
+    }).await.map_err(|_| format!("SSH 执行超时（{secs} 秒），请核实远端状态后再决定是否重试"))?
 }
 
 #[derive(Deserialize)]

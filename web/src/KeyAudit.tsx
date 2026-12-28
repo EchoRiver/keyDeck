@@ -41,6 +41,7 @@ export default function KeyAudit({server,scope,entries,ask}:Props) {
   const [error,setError]=useState('');
   const [checked,setChecked]=useState(0);
   const [query,setQuery]=useState('');
+  const [days,setDays]=useState<7|30|90>(7);
   const target=server.username+'@'+server.host+':'+server.port;
   const authorized=new Map(entries.filter(k=>k.status!=='invalid').map(k=>[k.fingerprint,k.name]));
   const all=[...new Set([...authorized.keys(),...Object.keys(report?.keys||{})])];
@@ -48,13 +49,13 @@ export default function KeyAudit({server,scope,entries,ask}:Props) {
     .join(' ').toLowerCase().includes(query.trim().toLowerCase()));
   const read=()=>ask({
     title:'读取 SSH 登录日志',
-    message:target+'\n将建立一次 SSH 连接，只读查询最近 90 天的 systemd 日志。此次连接本身可能产生登录记录。不会提权、修改授权或保存原始日志。',
+    message:target+'\n将建立一次 SSH 连接，只读查询最近 '+days+' 天的 systemd 日志。此次连接本身可能产生登录记录。不会提权、修改授权或保存原始日志。',
     confirmText:'确认读取',
     onConfirm:async()=>{
       setBusy(true);setError('');setReport(undefined);
       try {
         const result=await apiFetch<Report>('/api/v1/servers/'+server.id+'/key-audit',{
-          method:'POST',body:JSON.stringify({expected_target:target})
+          method:'POST',body:JSON.stringify({expected_target:target,days})
         });
         setReport(result);setChecked(Date.now());
       } catch(e) {setError(e instanceof Error?e.message:'日志读取失败')}
@@ -65,12 +66,20 @@ export default function KeyAudit({server,scope,entries,ask}:Props) {
   return <details className="border rounded-xl bg-white p-5 text-xs">
     <summary className="cursor-pointer font-semibold text-sm text-blue-800"><ShieldCheck size={15} className="inline mr-1"/>公钥安全审计</summary>
     <div className="mt-3 space-y-3">
-      <div className="flex items-center justify-between gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="leading-5 text-slate-600">
-          <strong>{target}</strong> · 最近 90 天，最多读取全机最近 10,000 条公钥成功记录。<br/>
+          <strong>{target}</strong> · 最近 {days} 天，最多读取全机最近 10,000 条公钥成功记录。<br/>
           按账号和指纹匹配，来源 IP 不能证明人员身份。未匹配不代表从未使用或可安全撤销。
         </div>
-        <button className="kd-action primary shrink-0" disabled={busy} onClick={read}>{busy?'读取中…':'读取登录日志'}</button>
+        <div className="flex items-center gap-2 shrink-0">
+          <div className="inline-flex items-center bg-slate-100 rounded-lg p-0.5">
+            {([7,30,90] as const).map(d=><button key={d} type="button" disabled={busy} onClick={()=>setDays(d)}
+              className={'px-2 py-1 rounded-md transition-colors '+(days===d?'bg-white text-slate-900 font-medium shadow-sm':'text-slate-500 hover:text-slate-800')}>
+              {d} 天
+            </button>)}
+          </div>
+          <button className="kd-action primary shrink-0" disabled={busy} onClick={read}>{busy?'读取中…':'读取登录日志'}</button>
+        </div>
       </div>
       {error && <div role="alert" className="text-red-700">{error}</div>}
       {!entries.length && <p>请使用「实时扫描服务器」核对当前授权列表。日志中的密钥不一定仍已授权。</p>}

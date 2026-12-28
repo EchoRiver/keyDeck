@@ -75,6 +75,8 @@ fn summarize(log: &str, account: &str) -> serde_json::Value {
 #[derive(serde::Deserialize)]
 pub(super) struct AuditRequest {
     expected_target: String,
+    #[serde(default)]
+    days: Option<u16>,
 }
 
 pub(super) async fn read(
@@ -84,6 +86,10 @@ pub(super) async fn read(
     Json(req): Json<AuditRequest>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let user = require_user(&state, &headers)?;
+    let days = match req.days.unwrap_or(7) {
+        7 | 30 | 90 => req.days.unwrap_or(7),
+        _ => return Err(err_resp(StatusCode::BAD_REQUEST, "仅支持查询 7、30 或 90 天日志")),
+    };
     let server = {
         let conn = state
             .db
@@ -97,8 +103,17 @@ pub(super) async fn read(
             "主机或账号已变更，请刷新后重新确认",
         ));
     }
-    let cmd="LC_ALL=C journalctl --no-pager -o short-unix --since='90 days ago' -n 10000 --grep='^Accepted publickey for ' _COMM=sshd _COMM=sshd-session";
-    let result = run_ssh_with_status(&state, &server, cmd, None).await;
+    let cmd = format!(
+        "LC_ALL=C journalctl --no-pager -o short-unix --since='{days} days ago' -n 10000 --grep='^Accepted publickey for ' _COMM=sshd _COMM=sshd-session"
+    );
+    let result = run_ssh_with_status_timeout(
+        &state,
+        &server,
+        &cmd,
+        None,
+        std::time::Duration::from_secs(60),
+    )
+    .await;
     let response = match result {
         Ok((0, out, err)) if err.trim().is_empty() => Ok(Json(summarize(&out, &server.username))),
         Ok((1, out, err))
@@ -129,6 +144,10 @@ pub(super) async fn read(
             StatusCode::BAD_GATEWAY,
             "无法确认日志完整性，请检查 journalctl 的 --grep 支持、权限和 SSH 警告",
         )),
+        Err(err) if err.contains("超时") => Err(err_resp(
+            StatusCode::GATEWAY_TIMEOUT,
+            format!("读取最近 {days} 天日志超时（60 秒），服务器日志量较大，请改选更短时间范围（如 7 天）重试"),
+        )),
         Err(err) => Err(err_resp(StatusCode::BAD_GATEWAY, err)),
     };
     if let Ok(conn) = state.db.lock() {
@@ -143,7 +162,7 @@ pub(super) async fn read(
             } else {
                 "failed"
             },
-            json!({"days":90}),
+            json!({"days":days}),
         );
     }
     response
