@@ -1,31 +1,79 @@
 import React,{useEffect,useRef,useState} from 'react';
-import {ArrowRight,ArrowLeftRight,Globe,Network,Play,Square,Plus,Pencil,Trash2,X,ShieldCheck} from 'lucide-react';
+import {ArrowRight,ArrowLeftRight,Check,Clock,Copy,Globe,Network,Play,Square,Plus,Pencil,Trash2,X,ShieldCheck} from 'lucide-react';
 import {endpoint} from './Hosts';
 import {binding,identity,readableError,readLocal,saveLocal,serviceSocket,type ServiceProps} from './serviceChannel';
 
 const titles={local:'本地转发',remote:'远程转发',dynamic:'动态代理'};
+const autoStopChoices:[number,string][]=[[0,'手动关闭'],[30,'30 分钟'],[120,'2 小时'],[480,'8 小时']];
 type Mode=keyof typeof titles;
-type Rule={id:string;name:string;serverId:string;bound:string;action:Mode;listen:number;destination:string;target_port:number};
-type Runtime={state:'starting'|'running'|'error'|'stopping';info?:string};
+type Rule={id:string;name:string;serverId:string;bound:string;action:Mode;listen:number;destination:string;target_port:number;autoStopMinutes?:number};
+type Runtime={state:'starting'|'running'|'error'|'stopping';info?:string;expiresAt?:number};
 const valid=(r:Rule)=>typeof r.id==='string'&&typeof r.name==='string'&&typeof r.serverId==='string'&&typeof r.bound==='string'&&
   Object.hasOwnProperty.call(titles,r.action)&&Number.isInteger(r.listen)&&r.listen>0&&r.listen<=65535&&
+  (r.autoStopMinutes===undefined||(Number.isInteger(r.autoStopMinutes)&&r.autoStopMinutes>=0&&r.autoStopMinutes<=1440))&&
   (r.action==='dynamic'||(typeof r.destination==='string'&&!!r.destination.trim()&&Number.isInteger(r.target_port)&&r.target_port>0&&r.target_port<=65535));
 const address=(r:Rule)=>'127.0.0.1:'+r.listen;
+const entryUrl=(r:Rule)=>r.action==='dynamic'?'socks5://'+address(r):address(r);
 const dest=(r:Rule)=>r.action==='dynamic'?'SOCKS 5':(r.destination.includes(':')?'['+r.destination+']':r.destination)+':'+r.target_port;
 const names={starting:'正在启动',running:'监听中',error:'未建立',stopping:'停止中'};
 const field='mt-1.5 w-full min-w-0 px-3 py-2 border border-slate-200 rounded-lg text-[13px] font-normal bg-white';
 type Props=ServiceProps&{visible:boolean;storage:string};
+
+function formatRemaining(expiresAt:number,now:number){
+  const mins=Math.max(1,Math.ceil((expiresAt-now)/60000));
+  if(mins>=60){
+    const h=Math.floor(mins/60);
+    const m=mins%60;
+    return m?`${h}小时${m}分`:`${h}小时`;
+  }
+  return `${mins} 分钟`;
+}
 
 export function PortForwards({visible,servers,storage,notify,ask,onBusy}:Props){
   const [rules,setRules]=useState<Rule[]>(()=>readLocal<Rule>(storage,valid));
   const [draft,setDraft]=useState<Rule>();
   const [status,setStatus]=useState<Record<string,Runtime>>({});
   const [filter,setFilter]=useState('');
+  const [copiedKey,setCopiedKey]=useState<string|null>(null);
+  const [now,setNow]=useState(()=>Date.now());
   const sockets=useRef(new Map<string,WebSocket|null>());
-  useEffect(()=>()=>{sockets.current.forEach(ws=>ws?.close());sockets.current.clear();},[]);
+  const timers=useRef(new Map<string,number>());
+  const rulesRef=useRef(rules);
+  rulesRef.current=rules;
+  const statusRef=useRef(status);
+  statusRef.current=status;
+
+  function clearTimer(id:string){
+    const t=timers.current.get(id);
+    if(t!==undefined){window.clearTimeout(t);timers.current.delete(id);}
+  }
+  useEffect(()=>()=>{
+    timers.current.forEach(t=>window.clearTimeout(t));
+    timers.current.clear();
+    sockets.current.forEach(ws=>ws?.close());
+    sockets.current.clear();
+  },[]);
   const live=(id:string)=>['starting','running','stopping'].includes(status[id]?.state);
   const activeIds=JSON.stringify(Array.from(new Set(rules.filter(r=>live(r.id)).map(r=>r.serverId))));
   useEffect(()=>onBusy(JSON.parse(activeIds)),[activeIds]);
+
+  const hasTimed=Object.values(status).some(r=>r.state==='running'&&r.expiresAt);
+  useEffect(()=>{
+    if(!hasTimed)return;
+    const tick=window.setInterval(()=>{
+      const current=Date.now();
+      setNow(current);
+      for(const [id,run] of Object.entries(statusRef.current)){
+        if(run.state==='running'&&run.expiresAt&&current>=run.expiresAt){
+          const rule=rulesRef.current.find(x=>x.id===id);
+          stop(id);
+          notify(`转发「${rule?.name||id}」已到点自动停止`);
+        }
+      }
+    },15000);
+    return ()=>window.clearInterval(tick);
+  },[hasTimed]);
+
   function update(id:string,value?:Runtime){
     setStatus(old=>{const next={...old};if(value)next[id]=value;else delete next[id];return next;});
   }
@@ -34,11 +82,58 @@ export function PortForwards({visible,servers,storage,notify,ask,onBusy}:Props){
     setRules(rows);return true;
   }
   function stop(id:string){
+    clearTimer(id);
     const ws=sockets.current.get(id);
     if(!ws){sockets.current.delete(id);update(id);return;}
     update(id,{state:'stopping'});
     if(ws.readyState===WebSocket.OPEN)ws.send('stop');
     else {sockets.current.delete(id);ws.close();update(id);}
+  }
+  function scheduleAutoStop(ruleId:string,ruleName:string,expiresAt:number){
+    clearTimer(ruleId);
+    const delay=Math.max(0,expiresAt-Date.now());
+    const t=window.setTimeout(()=>{
+      timers.current.delete(ruleId);
+      if(statusRef.current[ruleId]?.state==='running'){
+        stop(ruleId);
+        notify(`转发「${ruleName}」已到点自动停止`);
+      }
+    },delay);
+    timers.current.set(ruleId,t);
+  }
+  function extendAutoStop(rule:Rule,extraMinutes=30){
+    const cur=statusRef.current[rule.id];
+    if(!cur||cur.state!=='running')return;
+    const base=Math.max(Date.now(),cur.expiresAt||Date.now());
+    const nextExp=base+extraMinutes*60000;
+    setNow(Date.now());
+    update(rule.id,{...cur,expiresAt:nextExp});
+    scheduleAutoStop(rule.id,rule.name,nextExp);
+    notify(`已为「${rule.name}」延长 ${extraMinutes} 分钟`);
+  }
+  async function copyText(key:string,text:string,msg:string){
+    try{
+      await navigator.clipboard.writeText(text);
+      setCopiedKey(key);
+      notify(msg);
+      window.setTimeout(()=>setCopiedKey(c=>c===key?null:c),1800);
+    }catch{notify('无法写入剪贴板，请手动复制');}
+  }
+  function copyForAi(r:Rule){
+    const s=servers.find(x=>x.id===r.serverId);
+    const run=status[r.id];
+    const remain=run?.state==='running'&&run.expiresAt?`（约 ${formatRemaining(run.expiresAt,Date.now())} 后自动断开）`:'';
+    const stateText=run?.state==='running'?`监听中${remain}`:run?names[run.state]:'已停止（需先在 KeyDeck 启动）';
+    const text=[
+      `## SSH 端口转发入口（KeyDeck）`,
+      `- 规则名称：${r.name}（${titles[r.action]}）`,
+      `- ${r.action==='remote'?'远端监听':'本机访问地址'}：\`${entryUrl(r)}\``,
+      `- 映射目标：\`${dest(r)}\``,
+      s?`- 所属主机：${s.name} (${endpoint(s)})`:null,
+      `- 当前状态：${stateText}`,
+      `- 安全约束：仅用于只读分析与排查，请勿执行修改或删除操作。`,
+    ].filter(Boolean).join('\n');
+    void copyText('ai-'+r.id,text,'已复制转发信息（可直接粘贴给 AI）');
   }
   async function start(rule:Rule){
     const s=servers.find(x=>x.id===rule.serverId);
@@ -55,6 +150,7 @@ export function PortForwards({visible,servers,storage,notify,ask,onBusy}:Props){
       const owns=()=>sockets.current.get(id)===ws;
       const end=(info?:string)=>{
         if(!owns())return;
+        clearTimer(id);
         sockets.current.delete(id);update(id,info?{state:'error',info}:undefined);ws.close();
       };
       ws.onopen=()=>{if(owns())ws.send(JSON.stringify({...identity(s),confirmed:true,action:rule.action,listen:rule.listen,destination:rule.destination,target_port:rule.target_port}));};
@@ -64,19 +160,29 @@ export function PortForwards({visible,servers,storage,notify,ask,onBusy}:Props){
           const value=JSON.parse(e.data);
           if(value.type==='error')end(value.message||'启动失败');
           else if(value.type==='done')end();
-          else if(value.type==='listening'||value.type==='warning')update(id,{state:'running',info:value.message});
+          else if(value.type==='listening'||value.type==='warning'){
+            const mins=rule.autoStopMinutes||0;
+            const prevExp=statusRef.current[id]?.expiresAt;
+            const expiresAt=mins>0?(prevExp||Date.now()+mins*60000):undefined;
+            if(expiresAt&&!prevExp){
+              setNow(Date.now());
+              scheduleAutoStop(id,rule.name,expiresAt);
+            }
+            update(id,{state:'running',info:value.message,expiresAt});
+          }
         }catch{end('无法识别服务响应');}
       };
       ws.onclose=()=>end('转发通道已断开，检查网络后可手动启动。');
       ws.onerror=()=>end('无法连接本机转发服务。');
-    }catch(e){sockets.current.delete(id);update(id,{state:'error',info:readableError(e)});}
+    }catch(e){clearTimer(id);sockets.current.delete(id);update(id,{state:'error',info:readableError(e)});}
   }
   function confirmStart(r:Rule){
     const s=servers.find(x=>x.id===r.serverId);
     if(!s)return;
     const detail=r.action==='remote'?'远端监听 → 本机侧目标。服务器的 GatewayPorts 策略可能扩大监听范围，请先核对策略。':
       r.action==='local'?'本机监听 → 服务器侧目标。':'在本机开放 SOCKS 代理，本机其他进程也能使用该端口。';
-    ask({title:'启动'+titles[r.action],message:r.name+' · '+endpoint(s)+'\n'+address(r)+' → '+dest(r)+'\n\n'+detail+'\n退出 KeyDeck 时转发会停止。',confirmText:'确认启动',danger:r.action==='remote',onConfirm:()=>start(r)});
+    const timerHint=r.autoStopMinutes?`\n将在启动 ${r.autoStopMinutes>=60?(r.autoStopMinutes/60)+' 小时':r.autoStopMinutes+' 分钟'} 后自动断开。`:'\n退出 KeyDeck 时转发会停止。';
+    ask({title:'启动'+titles[r.action],message:r.name+' · '+endpoint(s)+'\n'+address(r)+' → '+dest(r)+'\n\n'+detail+timerHint,confirmText:'确认启动',danger:r.action==='remote',onConfirm:()=>start(r)});
   }
   if(!visible)return null;
   const filtered=rules.filter(r=>[r.name,titles[r.action],address(r),dest(r),servers.find(s=>s.id===r.serverId)?.name].join(' ').toLowerCase().includes(filter.trim().toLowerCase()));
@@ -85,7 +191,7 @@ export function PortForwards({visible,servers,storage,notify,ask,onBusy}:Props){
     <div className="bg-white px-6 py-5 border-b space-y-4">
       <div className="flex gap-3 items-center"><h1 className="text-xl font-bold">端口转发</h1>
         <span className="text-xs text-slate-500">{rules.filter(r=>status[r.id]?.state==='running').length} 个监听中</span>
-        <button className="ml-auto kd-action primary" disabled={!servers.length} onClick={()=>setDraft({id:'',name:'',action:'local',serverId:servers[0]?.id||'',bound:'',listen:8080,destination:'127.0.0.1',target_port:80})}><Plus size={15}/>新建规则</button>
+        <button className="ml-auto kd-action primary" disabled={!servers.length} onClick={()=>setDraft({id:'',name:'',action:'local',serverId:servers[0]?.id||'',bound:'',listen:8080,destination:'127.0.0.1',target_port:80,autoStopMinutes:0})}><Plus size={15}/>新建规则</button>
       </div>
       <div className="flex items-center gap-4 text-xs text-slate-500"><input className="rounded-lg border bg-slate-50 px-3 py-2.5 flex-1 max-w-md" placeholder="搜索名称、主机、类型或端口" value={filter} onChange={e=>setFilter(e.target.value)}/>
         <ShieldCheck size={15} className="ml-auto text-emerald-600"/>规则保存在本机 · 仅手动启动</div>
@@ -100,10 +206,30 @@ export function PortForwards({visible,servers,storage,notify,ask,onBusy}:Props){
         const stale=!s||binding(s)!==r.bound;
         const run=status[r.id];
         return <article key={r.id} className="bg-white rounded-xl border p-4 space-y-3 text-xs">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <span className="rounded-lg bg-blue-50 text-blue-600 p-2">{r.action==='dynamic'?<Globe size={17}/>:<ArrowLeftRight size={17}/>}</span>
-            <div className="min-w-0"><strong className="text-sm block truncate">{r.name}</strong><span className="text-slate-500">{titles[r.action]} · {s?.name||'主机已移除'}</span></div>
-            <span className={'ml-auto shrink-0 rounded px-2 py-1 '+(run?.state==='running'?'text-emerald-700 bg-emerald-50':run?.state==='error'?'text-red-700 bg-red-50':'text-slate-500 bg-slate-100')}>{run?names[run.state]:'已停止'}</span>
+            <div className="min-w-0">
+              <strong className="text-sm block truncate">{r.name}</strong>
+              <span className="text-slate-500">
+                {titles[r.action]} · {s?.name||'主机已移除'}
+                {!!r.autoStopMinutes && ` · 定时 ${r.autoStopMinutes>=60?(r.autoStopMinutes/60)+'小时':r.autoStopMinutes+'分钟'}`}
+              </span>
+            </div>
+            <span className={'ml-auto shrink-0 rounded px-2 py-1 '+(run?.state==='running'?'text-emerald-700 bg-emerald-50':run?.state==='error'?'text-red-700 bg-red-50':'text-slate-500 bg-slate-100')}>
+              {run?names[run.state]:'已停止'}
+              {run?.state==='running'&&run.expiresAt?` · 剩 ${formatRemaining(run.expiresAt,now)}`:''}
+            </span>
+            {run?.state==='running'&&run.expiresAt&&(
+              <button type="button" title="延长 30 分钟" className="kd-toggle text-slate-600" onClick={()=>extendAutoStop(r,30)}>
+                <Clock size={13}/>+30m
+              </button>
+            )}
+            <button type="button" title={'复制 ' + entryUrl(r)} className="kd-toggle" onClick={()=>void copyText('addr-'+r.id,entryUrl(r),'已复制 ' + entryUrl(r))}>
+              {copiedKey==='addr-'+r.id?<Check size={14} className="text-emerald-600"/>:<Copy size={14}/>}
+            </button>
+            <button type="button" title="复制转发说明给 AI" className="kd-toggle text-blue-700" onClick={()=>copyForAi(r)}>
+              {copiedKey==='ai-'+r.id?'已复制':'复制给 AI'}
+            </button>
             {live(r.id)?<button className="kd-action text-red-600" disabled={run?.state==='stopping'} onClick={()=>stop(r.id)}><Square size={13}/>停止</button>:
               <button className="kd-action" disabled={stale} onClick={()=>confirmStart(r)}><Play size={13}/>启动</button>}
             <button title="编辑规则" disabled={live(r.id)} className="kd-toggle disabled:opacity-30" onClick={()=>setDraft(r)}><Pencil size={14}/></button>
@@ -144,6 +270,21 @@ export function PortForwards({visible,servers,storage,notify,ask,onBusy}:Props){
           <label>监听端口<input type="number" className={field} required min={1} max={65535} value={draft.listen||''} onChange={e=>edit({listen:+e.target.value})}/></label>
           {draft.action!=='dynamic'&&<><label className="col-span-2">{draft.action==='remote'?'本机侧':'服务器侧'}目标地址<input className={field} required value={draft.destination} onChange={e=>edit({destination:e.target.value})}/></label>
           <label>目标端口<input type="number" required min={1} max={65535} className={field} value={draft.target_port||''} onChange={e=>edit({target_port:+e.target.value})}/></label></>}
+        </div>
+        <div className="space-y-1.5">
+          <span className="block text-slate-700">自动断开定时</span>
+          <div className="grid grid-cols-4 gap-1 bg-slate-100 p-1 rounded-lg text-xs">
+            {autoStopChoices.map(([mins,label])=>(
+              <button
+                key={mins}
+                type="button"
+                onClick={()=>edit({autoStopMinutes:mins})}
+                className={'py-1.5 rounded-md transition ' + ((draft.autoStopMinutes||0)===mins?'bg-white text-blue-600 shadow-sm font-semibold':'text-slate-600 hover:text-slate-900')}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
         </div>
         <p className="text-xs bg-blue-50 text-blue-800 rounded-lg p-3 leading-5">{draft.action==='dynamic'?'应用可使用本机 SOCKS 代理，由 SSH 主机访问目标。':draft.action==='local'?'访问本机监听端口时，通过 SSH 主机连接目标服务。':'访问远端监听端口时，通过本机连接目标。请核实服务器的 GatewayPorts 策略。'}</p>
         <div className="flex justify-end gap-2"><button className="kd-action" type="button" onClick={()=>setDraft(undefined)}>取消</button><button className="kd-action primary">保存规则</button></div>

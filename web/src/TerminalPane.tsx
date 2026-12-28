@@ -93,37 +93,53 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   const copyRecentOutputForAi = async () => {
     const term = termRef.current;
     if (!term) return;
-    const buf = term.buffer.active;
-    const logicalLines: string[] = [];
-    for (let i = 0; i < buf.length; i++) {
-      const line = buf.getLine(i);
-      if (!line) continue;
-      const text = line.translateToString(true);
-      if (line.isWrapped && logicalLines.length > 0) {
-        logicalLines[logicalLines.length - 1] += text;
-      } else {
-        logicalLines.push(text);
-      }
-    }
-    while (logicalLines.length > 0 && !logicalLines[logicalLines.length - 1].trim()) {
-      logicalLines.pop();
-    }
-    const tail = logicalLines.slice(-100);
+    const selected = term.getSelection().trim();
     const title = server?.name ?? (isLocal ? '本地终端' : endpoint);
+    let body = '';
+    let scopeLabel = '';
+    let toastLabel = '';
+
+    if (selected) {
+      body = selected;
+      const lineCount = selected.split(/\r?\n/).length;
+      scopeLabel = `选中内容（${lineCount} 行）`;
+      toastLabel = `已复制选中的 ${lineCount} 行终端输出（可直接粘贴给 AI）`;
+    } else {
+      const buf = term.buffer.active;
+      const logicalLines: string[] = [];
+      for (let i = 0; i < buf.length; i++) {
+        const line = buf.getLine(i);
+        if (!line) continue;
+        const text = line.translateToString(true);
+        if (line.isWrapped && logicalLines.length > 0) {
+          logicalLines[logicalLines.length - 1] += text;
+        } else {
+          logicalLines.push(text);
+        }
+      }
+      while (logicalLines.length > 0 && !logicalLines[logicalLines.length - 1].trim()) {
+        logicalLines.pop();
+      }
+      const tail = logicalLines.slice(-200);
+      body = tail.length ? tail.join('\n') : '(当前终端缓冲区无输出)';
+      scopeLabel = `最近 ${tail.length} 行`;
+      toastLabel = `已复制最近 ${tail.length} 行终端输出（可直接粘贴给 AI）`;
+    }
+
     const payload = [
-      `## 终端最近输出（KeyDeck）`,
+      `## 终端输出（KeyDeck）`,
       `- 会话：${title}${!isLocal ? ` (${endpoint})` : ''}`,
       `- 状态：${stateLabel}`,
-      `- 行数：最近 ${tail.length} 行`,
+      `- 范围：${scopeLabel}`,
       ``,
       '```text',
-      tail.length ? tail.join('\n') : '(当前终端缓冲区无输出)',
+      body,
       '```',
     ].join('\n');
     try {
       await navigator.clipboard.writeText(payload);
       setCopiedAi(true);
-      onNotify?.(`已复制最近 ${tail.length} 行终端输出（可直接粘贴给 AI）`);
+      onNotify?.(toastLabel);
       window.setTimeout(() => setCopiedAi(false), 1800);
     } catch {
       onNotify?.('无法写入剪贴板，请手动选中终端文本复制');
@@ -424,7 +440,8 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
             </>}
             <button type="button" className={tool} title="搜索终端输出 (Ctrl+F)" aria-pressed={showSearch}
               onClick={() => { setPanel(null); setShowSearch(v => !v); }}><Search size={15} /></button>
-            <button type="button" className={tool} title="复制最近 100 行输出给 AI"
+            <button type="button" className={tool} title="复制给 AI（优先选中内容，否则最近 200 行）"
+              onMouseDown={e => e.preventDefault()}
               onClick={() => void copyRecentOutputForAi()}>
               {copiedAi ? <Check size={15} className="text-emerald-400" /> : <Copy size={15} />}
             </button>
