@@ -68,6 +68,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/keys/:id/reveal", post(reveal_key))
         .route("/api/v1/keys/:id/extend", post(extend_key))
         .route("/api/v1/keys/:id/revoke", post(revoke_key))
+        .route("/api/v1/keys/:id/cleanup-temp", post(cleanup_key_temp))
         .route("/api/v1/keys/:id/download", get(download_key))
         // Local keys (strictly scoped to config.local_keys_dir)
         .route("/api/v1/local-keys", get(list_local_keys).delete(delete_local_key))
@@ -372,6 +373,73 @@ async fn get_key(
     Ok(Json(view))
 }
 
+fn ai_temp_key_filename(key_name: &str) -> String {
+    let mut safe: String = key_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if safe.is_empty() {
+        safe = "ai".to_string();
+    }
+    format!("keydeck_temp_{safe}.key")
+}
+
+fn cleanup_ai_temp_key_file(key_name: &str) -> bool {
+    let path = std::env::temp_dir().join(ai_temp_key_filename(key_name));
+    let Ok(meta) = std::fs::symlink_metadata(&path) else {
+        return false;
+    };
+    if !meta.file_type().is_file() || meta.len() > 64 * 1024 {
+        return false;
+    }
+    // Best-effort zero-overwrite before unlinking (clear readonly attribute if set by icacls/chmod)
+    if let Ok(mut perms) = std::fs::metadata(&path).map(|m| m.permissions()) {
+        if perms.readonly() {
+            perms.set_readonly(false);
+            let _ = std::fs::set_permissions(&path, perms);
+        }
+    }
+    if meta.len() > 0 {
+        let _ = std::fs::write(&path, vec![0u8; meta.len() as usize]);
+    }
+    std::fs::remove_file(&path).is_ok()
+}
+
+async fn cleanup_key_temp(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let user = require_user(&state, &headers)?;
+    let conn = state.db.lock().map_err(|_| err_resp(StatusCode::INTERNAL_SERVER_ERROR, "db error"))?;
+    let name: String = conn
+        .query_row("SELECT name FROM keys WHERE id = ?1", params![id], |r| r.get(0))
+        .map_err(|_| err_resp(StatusCode::NOT_FOUND, "密钥不存在"))?;
+    let cleaned = cleanup_ai_temp_key_file(&name);
+    let fname = ai_temp_key_filename(&name);
+    audit::record(
+        &conn,
+        Some(user.id),
+        "127.0.0.1",
+        "key.cleanup_temp",
+        &name,
+        "success",
+        json!({ "cleaned": cleaned, "file": fname }),
+    );
+    let msg = if cleaned {
+        format!("已擦除并删除本机临时私钥文件：{fname}")
+    } else {
+        format!("本机临时目录未发现残留文件：{fname}")
+    };
+    Ok(Json(json!({ "ok": true, "cleaned": cleaned, "message": msg })))
+}
+
 async fn delete_key(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -389,8 +457,14 @@ async fn delete_key(
     }
     conn.execute("DELETE FROM keys WHERE id = ?1", params![id])
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    audit::record(&conn, Some(user.id), "127.0.0.1", "key.delete", &name, "success", json!({ "key_id": id }));
-    Ok(Json(json!({ "ok": true, "message": format!("已删除托管密钥「{name}」") })))
+    let cleaned = cleanup_ai_temp_key_file(&name);
+    audit::record(&conn, Some(user.id), "127.0.0.1", "key.delete", &name, "success", json!({ "key_id": id, "cleaned_temp_file": cleaned }));
+    let msg = if cleaned {
+        format!("已删除托管密钥「{name}」，并已自动擦除本机临时私钥文件")
+    } else {
+        format!("已删除托管密钥「{name}」")
+    };
+    Ok(Json(json!({ "ok": true, "cleaned_temp_file": cleaned, "message": msg })))
 }
 
 async fn reveal_key(

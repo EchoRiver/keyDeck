@@ -143,6 +143,7 @@ const AUDIT_ACTION_LABELS: Record<string, string> = {
   'key.reveal': '查看托管密钥',
   'key.extend': '延长临时密钥',
   'key.revoke': '吊销托管密钥',
+  'key.cleanup_temp': '清理临时私钥文件',
   'key.download': '下载托管密钥',
   'local_key.generate': '生成本机密钥',
   'local_key.import': '导入本机密钥',
@@ -389,13 +390,15 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
         method: 'POST',
       });
       const srv = servers.find((s) => s.id === serverId);
-      const safeFile = (key.name.replace(/[^a-zA-Z0-9._-]/g, '_') || 'keydeck_ai') + '.key';
-      const keyPath = `/tmp/${safeFile}`;
+      const safeFile = 'keydeck_temp_' + (key.name.replace(/[^a-zA-Z0-9._-]/g, '_') || 'ai') + '.key';
+      const unixKeyPath = `/tmp/${safeFile}`;
+      const winKeyPath = `$env:TEMP\\${safeFile}`;
       const expiry = key.expires_at ? new Date(key.expires_at).toLocaleString() : '长期有效';
       const hostLine = srv ? srv.host : '<服务器IP或域名>';
       const portLine = srv ? String(srv.port) : '22';
       const userLine = srv ? srv.username : 'root';
       const portFlag = portLine === '22' ? '' : ` -p ${portLine}`;
+      const priv = result.secret.trimEnd();
       const text = [
         `## SSH 连接信息（KeyDeck 临时密钥）`,
         srv ? `- 主机名称：${srv.name}` : null,
@@ -405,18 +408,28 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
         `- 密钥名称：${key.name}`,
         `- 本机有效期：${expiry}`,
         ``,
-        `### 1. 保存临时私钥并设置权限（Linux / macOS）`,
-        '```bash',
-        `cat <<'EOF' > ${keyPath}`,
-        result.secret.trimEnd(),
-        `EOF`,
-        `chmod 600 ${keyPath}`,
+        `### 方式 A：Windows（PowerShell）`,
+        '```powershell',
+        `$key = "${winKeyPath}"`,
+        `@'`,
+        priv,
+        `'@ | Set-Content -Path $key -Encoding ascii`,
+        `icacls $key /inheritance:r /grant:r "$($env:USERNAME):(F)" | Out-Null`,
+        `ssh -i $key${portFlag} ${userLine}@${hostLine}`,
+        `# 用完删除临时私钥：Remove-Item $key -Force`,
         '```',
         ``,
-        `### 2. SSH 直连命令`,
+        `### 方式 B：Linux / macOS（Bash）`,
         '```bash',
-        `ssh -i ${keyPath}${portFlag} ${userLine}@${hostLine}`,
+        `cat <<'EOF' > ${unixKeyPath}`,
+        priv,
+        `EOF`,
+        `chmod 600 ${unixKeyPath}`,
+        `ssh -i ${unixKeyPath}${portFlag} ${userLine}@${hostLine}`,
+        `# 用完删除临时私钥：rm -f ${unixKeyPath}`,
         '```',
+        ``,
+        `> 用完请删除临时私钥文件，并在 KeyDeck「公钥管理」中撤销服务器上的对应公钥。`,
       ]
         .filter((line) => line !== null)
         .join('\n');
@@ -3012,12 +3025,31 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
                             <button className="text-slate-600 hover:underline disabled:opacity-50" disabled={k.status!=='active' || Boolean(k.expires_at && Date.parse(k.expires_at)<=Date.now())}
                               onClick={()=>revealKey(k.id,k.name)}>{k.public_content?'查看私钥':'查看明文'}</button>
                           </div>
+                          <div className="flex flex-col gap-1.5 items-end">
+                            {k.public_content && (
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  try {
+                                    const r = await apiFetch<{ message?: string }>(`/api/v1/keys/${k.id}/cleanup-temp`, { method: 'POST' });
+                                    notify(r.message || '已完成清理');
+                                    loadAll();
+                                  } catch (err: any) {
+                                    notify(err.message || '清理失败');
+                                  }
+                                }}
+                                className="text-amber-700 hover:underline"
+                                title="擦除并删除本机临时目录下由「复制给 AI」落盘的临时私钥文件"
+                              >
+                                清理临时文件
+                              </button>
+                            )}
                           <button
                               type="button"
                               onClick={() => {
                                 askConfirm({
                                   title: `删除托管密钥「${k.name}」`,
-                                  message: '只会删除本机托管记录，远程公钥仍可能有效。请先核实服务器授权已撤销。',
+                                  message: '将删除本机托管记录，并自动擦除本机临时目录下对应的 AI 临时私钥文件（不会碰 ~/.ssh 本机密钥；远程公钥仍需在「公钥管理」撤销）。',
                                   confirmText: '确认删除',
                                   danger: true,
                                   onConfirm: async () => {
@@ -3035,6 +3067,7 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
                             >
                               删除
                             </button>
+                          </div>
                           </div>
                         </div>
                       ))}
