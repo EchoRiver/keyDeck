@@ -2,7 +2,7 @@
 
 面向 Windows 的 SSH 桌面客户端。把常用主机、分屏终端、SFTP 传输和端口转发放在同一个工作台里。主机配置和操作记录保存在本机。
 
-[下载正式版](https://github.com/EchoRiver/keyDeck/releases) · [查看构建进度](https://github.com/EchoRiver/keyDeck/actions/workflows/windows-release.yml) · [Windows 验收说明](docs/Windows-RC.md)
+[下载正式版](https://github.com/EchoRiver/keyDeck/releases) · [使用说明书](docs/使用说明书.md) · [查看构建进度](https://github.com/EchoRiver/keyDeck/actions/workflows/windows-release.yml) · [Windows 验收说明](docs/Windows-RC.md)
 
 ![KeyDeck 主机工作台，展示按环境和分组筛选的模拟主机](docs/screenshots/hosts.png)
 
