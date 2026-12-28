@@ -647,7 +647,6 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
   const generation = targetGeneration.current;
   const stillCurrent = () => generation === targetGeneration.current;
   const showRemote = (page: 'sftp' | 'pubkeys') => {
-    setLegacyFiles(false);
     if (activeTabObj?.temporary && currentId===activeTabObj.temporary.id) {
       const temp=activeTabObj.temporary;
       askConfirm({title:'先保存临时主机',message:'远程文件和公钥管理需要已保存的主机身份，是否预填主机配置？',confirmText:'填写配置',
@@ -1936,6 +1935,15 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
                             title="返回上级目录"
                           >
                             <ArrowUp className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={remoteFilesLoading}
+                            onClick={() => loadRemoteDir(remotePath || remotePathInput || undefined)}
+                            className="p-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-40"
+                            title="刷新当前目录"
+                          >
+                            <RefreshCw className={`w-3.5 h-3.5 ${remoteFilesLoading ? 'animate-spin' : ''}`} />
                           </button>
                           <form
                             onSubmit={(e) => {
