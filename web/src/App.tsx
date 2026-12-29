@@ -1629,6 +1629,26 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
                       setHostSubTab('files');
                     }}
                   />
+                  {(remotePath || remoteFilesLoading) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        dirRequest.current += 1;
+                        setRemoteFilesLoading(false);
+                        setRemotePath('');
+                        setRemotePathInput('');
+                        setRemoteParentPath(null);
+                        setRemoteFiles([]);
+                        setRemotePreview(null);
+                        setRemoteReadOnly(true);
+                        notify('已断开当前远程文件预览');
+                      }}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-600 hover:text-red-600 hover:border-red-200 hover:bg-red-50 font-medium transition-colors"
+                      title="中止读取并断开当前远程目录"
+                    >
+                      <X className="w-3.5 h-3.5" /> 断开
+                    </button>
+                  )}
                 </div>
               </div>
             ) : (

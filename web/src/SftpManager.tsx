@@ -296,7 +296,16 @@ export function SftpManager({owner,recoveryOpen,showRecovery,onCount,focusFiles,
         <div className="flex items-center gap-2 px-4 h-12 shrink-0 border-b">
           <Server size={16} className="text-blue-600 shrink-0"/><strong className="truncate">{server.name}</strong>
           <span className="mono text-slate-500 truncate">{endpoint(server)}</span>
-          {directory&&<button title="清空远程列表" className={icon+' ml-auto'} onClick={()=>{listing.current?.abort();setDirectory(undefined);setError('');}}><Unlink size={15}/></button>}
+          {(directory || loading) && (
+            <button
+              type="button"
+              title="断开当前远程目录视图"
+              className="ml-auto inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 text-slate-600 hover:text-red-600 hover:border-red-200 hover:bg-red-50 transition-colors shrink-0"
+              onClick={() => { listing.current?.abort(); setDirectory(undefined); setError(''); }}
+            >
+              <Unlink size={13} /> 断开
+            </button>
+          )}
         </div>
         <form className="flex items-center px-3 gap-1.5 py-2 border-b" onSubmit={e=>{e.preventDefault();void read(path);}}>
           <button type="button" className={icon} title="远程上级目录" disabled={!directory||directory.path==='/'||loading} onClick={()=>read(parent(directory!.path))}><ArrowUp size={15}/></button>
