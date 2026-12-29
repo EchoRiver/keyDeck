@@ -1,5 +1,5 @@
 import React,{useEffect,useRef,useState} from 'react';
-import {ArrowUp,ArrowUpRight,ArrowDownLeft,Folder,FolderOpen,File as FileIcon,HardDrive,Server,RefreshCw,Upload,Download,Pause,Play,X,Search,Unlink} from 'lucide-react';
+import {ArrowUp,ArrowUpRight,ArrowDownLeft,Eye,Folder,FolderOpen,File as FileIcon,HardDrive,Server,RefreshCw,Upload,Download,Pause,Play,X,Search,Unlink} from 'lucide-react';
 import {endpoint} from './Hosts';
 import {ServerPicker} from './ServerPicker';
 import {binding,readableError,type ServiceProps} from './serviceChannel';
@@ -22,7 +22,7 @@ const icon='p-1.5 rounded-md hover:bg-slate-100 hover:text-blue-600 disabled:opa
 const field='min-w-0 flex-1 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs focus:border-blue-400';
 type Props=ServiceProps&{
   owner:number; recoveryOpen:boolean;showRecovery:(open:boolean)=>void;onCount:(n:number)=>void;focusFiles:(id:string)=>void;
-  server?:ServerItem;hostColor:(n:string)=>string;change:(id:string)=>void;legacy:()=>void;visible:boolean;};
+  server?:ServerItem;hostColor:(n:string)=>string;change:(id:string)=>void;legacy:()=>void;onPreview?:(server:ServerItem,filePath:string)=>void;visible:boolean;};
 
 function FileRows({items,remote,row}:{items:Local[];remote:boolean;row:(item:Local,remote:boolean,index:number)=>React.ReactNode}){
   const container=useRef<HTMLDivElement>(null);
@@ -45,7 +45,7 @@ function FileRows({items,remote,row}:{items:Local[];remote:boolean;row:(item:Loc
   </div>;
 }
 
-export function SftpManager({owner,recoveryOpen,showRecovery,onCount,focusFiles,server,servers,change,hostColor,visible,legacy,ask,notify,onBusy}:Props){
+export function SftpManager({owner,recoveryOpen,showRecovery,onCount,focusFiles,server,servers,change,hostColor,visible,legacy,onPreview,ask,notify,onBusy}:Props){
   const [directory,setDirectory]=useState<Directory>();
   const [path,setPath]=useState('.');
   const [filter,setFilter]=useState('');
@@ -233,6 +233,11 @@ export function SftpManager({owner,recoveryOpen,showRecovery,onCount,focusFiles,
       {dir?<Folder size={16} className="shrink-0 text-blue-500" fill="#dbeafe"/>:<FileIcon size={15} className="shrink-0 text-slate-400"/>}
       {dir?<button className="truncate text-left hover:text-blue-600 flex-1 min-w-0" onClick={act}>{item.name}</button>:<span className="truncate flex-1" title={item.name}>{item.name}</span>}
       <span className="text-slate-400 text-[11px] tabular-nums">{dir?'文件夹':item.kind==='link'?'链接':human(item.size)}</span>
+      {remote&&!dir&&item.kind==='file'&&onPreview&&server&&(
+        <button className={icon} title={'只读预览 '+item.name} onClick={()=>onPreview(server,join(directory!.path,item.name))}>
+          <Eye size={14}/>
+        </button>
+      )}
       <button disabled={disabled} className={icon} title={(dir?'打开 ':remote?'下载 ':'上传 ')+item.name} onClick={act}>
         {dir?<FolderOpen size={14}/>:remote?<Download size={14}/>:<Upload size={14}/>}
       </button>

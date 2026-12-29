@@ -280,6 +280,8 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
   // Per-server in-memory caches for instant 0ms tab/server switching
   const remoteKeysCacheRef = React.useRef<Record<string, any>>({});
   const remoteAccountsCacheRef = React.useRef<Record<string, { accounts: Array<{ username: string; uid: number; gid: number; home: string; shell: string; is_root: boolean }>; scanned: boolean }>>({});
+  const remoteDirCacheRef = React.useRef<Record<string, { current_path: string; parent_path: string | null; entries: Array<{ name: string; path: string; is_dir: boolean; is_symlink?: boolean; size: number; mode: string; modified_at: string }> }>>({});
+  const remotePreviewCacheRef = React.useRef<Record<string, { path: string; content: string; size_bytes: number; tail_lines: number }>>({});
 
   // Data
   const [servers, setServers] = useState<ServerItem[]>([]);
@@ -655,8 +657,38 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
   const activeHost = servers.find(s => s.id === currentId) ?? null;
   const targetGeneration = React.useRef(0);
   const dirRequest = React.useRef(0);
+  const previewRequestRef = React.useRef(0);
   const generation = targetGeneration.current;
   const stillCurrent = () => generation === targetGeneration.current;
+  const openPreviewForServer = async (serverId: string, filePath: string, lines = remotePreviewLines, force = false) => {
+    const reqId = ++previewRequestRef.current;
+    const cacheKey = `${serverId}::${filePath}::${lines}`;
+    const cached = !force ? remotePreviewCacheRef.current[cacheKey] : undefined;
+    if (cached) {
+      setRemotePreview(cached);
+      setRemotePreviewLoading(false);
+      return;
+    }
+    setRemotePreviewLoading(true);
+    setRemotePreview((cur) => cur && cur.path === filePath ? cur : { path: filePath, content: '读取中...', size_bytes: 0, tail_lines: lines });
+    try {
+      const res = await apiFetch<{ path: string; content: string; size_bytes: number; tail_lines: number }>(
+        `/api/v1/servers/${serverId}/remote-file-preview?path=${encodeURIComponent(filePath)}&lines=${lines}`
+      );
+      const keys = Object.keys(remotePreviewCacheRef.current);
+      if (keys.length >= 30) delete remotePreviewCacheRef.current[keys[0]];
+      remotePreviewCacheRef.current[cacheKey] = res;
+      if (previewRequestRef.current === reqId) setRemotePreview(res);
+    } catch (err: any) {
+      if (previewRequestRef.current === reqId) {
+        setRemotePreview(null);
+        notify(err.message || '预览文件失败');
+      }
+    } finally {
+      if (previewRequestRef.current === reqId) setRemotePreviewLoading(false);
+    }
+  };
+
   const showRemote = (page: 'sftp' | 'pubkeys') => {
     if (activeTabObj?.temporary && currentId===activeTabObj.temporary.id) {
       const temp=activeTabObj.temporary;
@@ -1539,7 +1571,8 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
         </div>
         <SftpManager owner={user.id} recoveryOpen={recoveryOpen} showRecovery={setRecoveryOpen} onCount={setRecoveryCount}
           focusFiles={id=>{setSelectedHostId(id);setLegacyFiles(false);setActiveTopTab('sftp');}} visible={activeTopTab==='sftp'&&!legacyFiles} server={activeTopTab==='sftp'?activeHost??undefined:undefined}
-          servers={servers} change={setSelectedHostId} notify={notify} hostColor={hostColor} ask={askConfirm} onBusy={setTransferIds} legacy={()=>setLegacyFiles(true)}/>
+          servers={servers} change={setSelectedHostId} notify={notify} hostColor={hostColor} ask={askConfirm} onBusy={setTransferIds} legacy={()=>setLegacyFiles(true)}
+          onPreview={(srv, fp) => { setSelectedHostId(srv.id); void openPreviewForServer(srv.id, fp, remotePreviewLines, false); }}/>
         {activeTabObj?.kind === 'local-terminal' || activeTabObj?.kind === 'terminal' || (activeTopTab==='sftp' && activeHost && !legacyFiles) ? null : (activeTopTab === 'sftp' || activeTopTab === 'pubkeys') && !activeHost ? (
           <div className="flex-1 flex flex-col min-w-0 bg-[#F1F5F9] overflow-y-auto">
             <div className="bg-white border-b border-slate-200 px-6 py-3 flex items-center justify-between gap-3">
@@ -1634,6 +1667,13 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
                       type="button"
                       onClick={() => {
                         dirRequest.current += 1;
+                        previewRequestRef.current += 1;
+                        Object.keys(remoteDirCacheRef.current).forEach((k) => {
+                          if (k.startsWith(`${activeHost.id}::`)) delete remoteDirCacheRef.current[k];
+                        });
+                        Object.keys(remotePreviewCacheRef.current).forEach((k) => {
+                          if (k.startsWith(`${activeHost.id}::`)) delete remotePreviewCacheRef.current[k];
+                        });
                         setRemoteFilesLoading(false);
                         setRemotePath('');
                         setRemotePathInput('');
@@ -1759,14 +1799,26 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
               )}
 
               {activeTopTab !== 'pubkeys' && (activeTopTab === 'sftp' || hostSubTab === 'files') && (() => {
-                const loadRemoteDir = async (dir?: string) => {
+                const loadRemoteDir = async (dir?: string, force = false) => {
                   if (!stillCurrent()) return;
+                  const normDir = (dir || '').trim();
+                  const cacheKey = `${activeHost.id}::${normDir || '__HOME__'}`;
+                  if (!force && remoteDirCacheRef.current[cacheKey]) {
+                    const hit = remoteDirCacheRef.current[cacheKey];
+                    setRemoteReadOnly(true);
+                    setRemoteFilesError('');
+                    setRemotePath(hit.current_path);
+                    setRemotePathInput(hit.current_path);
+                    setRemoteParentPath(hit.parent_path);
+                    setRemoteFiles(hit.entries);
+                    return;
+                  }
                   const request = ++dirRequest.current;
                   setRemoteReadOnly(true);
                   setRemoteFilesLoading(true);
                   setRemoteFilesError('');
                   try {
-                    const q = dir && dir.trim() ? `?path=${encodeURIComponent(dir.trim())}` : '';
+                    const q = normDir ? `?path=${encodeURIComponent(normDir)}` : '';
                     const res = await apiFetch<{
                       current_path: string;
                       parent_path: string | null;
@@ -1774,6 +1826,9 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
                     }>(`/api/v1/servers/${activeHost.id}/remote-files${q}`);
                     if (!stillCurrent() || dirRequest.current !== request) return;
                     const entries = res.entries || [];
+                    const entryObj = { current_path: res.current_path, parent_path: res.parent_path, entries };
+                    remoteDirCacheRef.current[cacheKey] = entryObj;
+                    remoteDirCacheRef.current[`${activeHost.id}::${res.current_path}`] = entryObj;
                     setRemotePath(res.current_path);
                     setRemotePathInput(res.current_path);
                     setRemoteParentPath(res.parent_path);
@@ -1798,20 +1853,8 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
                   return `${(n / (1024 * 1024)).toFixed(2)} MB`;
                 };
 
-                const openRemoteFilePreview = async (filePath: string, lines = remotePreviewLines) => {
-                  setRemotePreviewLoading(true);
-                  setRemotePreview((cur) => cur && cur.path === filePath ? cur : { path: filePath, content: '读取中...', size_bytes: 0, tail_lines: lines });
-                  try {
-                    const res = await apiFetch<{ path: string; content: string; size_bytes: number; tail_lines: number }>(
-                      `/api/v1/servers/${activeHost.id}/remote-file-preview?path=${encodeURIComponent(filePath)}&lines=${lines}`
-                    );
-                    if (stillCurrent()) setRemotePreview(res);
-                  } catch (err: any) {
-                    setRemotePreview(null);
-                    notify(err.message || '预览文件失败');
-                  } finally {
-                    setRemotePreviewLoading(false);
-                  }
+                const openRemoteFilePreview = async (filePath: string, lines = remotePreviewLines, force = false) => {
+                  await openPreviewForServer(activeHost.id, filePath, lines, force);
                 };
 
                 const downloadRemoteFile = async (filePath: string) => {
@@ -1871,7 +1914,7 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
                     if (!stillCurrent()) return notify(activeHost.name + ' 上传完成，请查看该主机记录');
                     setRemoteReadOnly(true);
                     notify(res.message || '上传成功');
-                    await Promise.all([loadRemoteDir(targetDir), loadUploadHistory()]);
+                    await Promise.all([loadRemoteDir(targetDir, true), loadUploadHistory()]);
                   } catch (err: any) {
                     if (!stillCurrent()) return notify(activeHost.name + ' 上传失败');
                     notify(err.message || '上传失败');
@@ -1966,7 +2009,7 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
                           <button
                             type="button"
                             disabled={remoteFilesLoading}
-                            onClick={() => loadRemoteDir(remotePath || remotePathInput || undefined)}
+                            onClick={() => loadRemoteDir(remotePath || remotePathInput || undefined, true)}
                             className="p-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-40"
                             title="刷新当前目录"
                           >
@@ -1976,7 +2019,7 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
                             onSubmit={(e) => {
                               e.preventDefault();
                               setRemotePathDropdownOpen(false);
-                              loadRemoteDir(remotePathInput);
+                              loadRemoteDir(remotePathInput, remotePathInput.trim() === remotePath);
                             }}
                             className="relative flex items-center gap-1.5 flex-1 min-w-0"
                           >
@@ -4108,17 +4151,7 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
                   onChange={async (e) => {
                     const n = Number(e.target.value) || 200;
                     setRemotePreviewLines(n);
-                    setRemotePreviewLoading(true);
-                    try {
-                      const res = await apiFetch<{ path: string; content: string; size_bytes: number; tail_lines: number }>(
-                        `/api/v1/servers/${activeHost.id}/remote-file-preview?path=${encodeURIComponent(remotePreview.path)}&lines=${n}`
-                      );
-                      if (stillCurrent()) setRemotePreview(res);
-                    } catch (err: any) {
-                      notify(err.message || '刷新失败');
-                    } finally {
-                      setRemotePreviewLoading(false);
-                    }
+                    await openPreviewForServer(activeHost.id, remotePreview.path, n, false);
                   }}
                   className="px-2 py-1 rounded border border-slate-200 bg-white"
                 >
@@ -4130,19 +4163,7 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
                 <button
                   type="button"
                   disabled={remotePreviewLoading}
-                  onClick={async () => {
-                    setRemotePreviewLoading(true);
-                    try {
-                      const res = await apiFetch<{ path: string; content: string; size_bytes: number; tail_lines: number }>(
-                        `/api/v1/servers/${activeHost.id}/remote-file-preview?path=${encodeURIComponent(remotePreview.path)}&lines=${remotePreviewLines}`
-                      );
-                      if (stillCurrent()) setRemotePreview(res);
-                    } catch (err: any) {
-                      notify(err.message || '刷新失败');
-                    } finally {
-                      setRemotePreviewLoading(false);
-                    }
-                  }}
+                  onClick={() => void openPreviewForServer(activeHost.id, remotePreview.path, remotePreviewLines, true)}
                   className="px-2.5 py-1 rounded border border-slate-200 bg-white hover:bg-slate-100"
                 >
                   {remotePreviewLoading ? '刷新中' : '刷新'}
@@ -4180,7 +4201,15 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
                 >
                   <Download className="w-3 h-3" /> 下载
                 </button>
-                <button type="button" onClick={() => setRemotePreview(null)} className="p-1 text-slate-400 hover:text-slate-700">
+                <button
+                  type="button"
+                  onClick={() => {
+                    previewRequestRef.current += 1;
+                    setRemotePreviewLoading(false);
+                    setRemotePreview(null);
+                  }}
+                  className="p-1 text-slate-400 hover:text-slate-700"
+                >
                   <X className="w-4 h-4" />
                 </button>
               </div>
