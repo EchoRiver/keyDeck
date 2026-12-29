@@ -104,7 +104,7 @@ def run(page,shot):
         page.evaluate(FIXTURE)
         assert page.evaluate("!services.length && !sockets.length")
     def browse():
-        button('远程文件').click()
+        button('SFTP').click()
         button('API Gateway ops@192.0.2.1:2222').click()
         t=page.evaluate('performance.now()')
         button('连接并读取远程目录').click()

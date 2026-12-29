@@ -1191,14 +1191,14 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
     open:['通道已打开，登录状态请查看终端','#38bdf8'],closed:['已断开','#94a3b8'],error:['连接异常','#fb7185'],picker:['选择会话','#cbd5e1']
   };
   const sidebarItems: { key: NavKey; label: string; icon: React.ReactNode }[] = [
-    { key: 'hosts', label: '主机', icon: <Server className="w-4 h-4" /> },
-    { key: 'workspaces', label: '工作空间', icon: <PanelsTopLeft size={16}/> },
-    { key: 'forward', label: '端口转发', icon: <Network size={16}/> },
-    { key: 'keychain', label: '密钥与身份', icon: <KeyRound className="w-4 h-4" /> },
-    { key: 'snippets', label: '常用命令', icon: <Braces className="w-4 h-4" /> },
-    { key: 'files', label: '本机配置文件', icon: <FileText size={16} /> },
-    { key: 'backup', label: '备份与恢复', icon: <Archive className="w-4 h-4" /> },
-    { key: 'logs', label: '操作审计', icon: <Clock className="w-4 h-4" /> },
+    { key: 'hosts', label: 'Hosts', icon: <Server className="w-4 h-4" /> },
+    { key: 'workspaces', label: 'Workspaces', icon: <PanelsTopLeft size={16}/> },
+    { key: 'forward', label: 'Port Forwarding', icon: <Network size={16}/> },
+    { key: 'keychain', label: 'Keychain', icon: <KeyRound className="w-4 h-4" /> },
+    { key: 'snippets', label: 'Snippets', icon: <Braces className="w-4 h-4" /> },
+    { key: 'files', label: 'Local Config', icon: <FileText size={16} /> },
+    { key: 'backup', label: 'Backup', icon: <Archive className="w-4 h-4" /> },
+    { key: 'logs', label: 'Logs', icon: <Clock className="w-4 h-4" /> },
   ];
 
   const renderFilesView = () => (
@@ -1358,12 +1358,12 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
         onDoubleClick={(e) => {
           if (e.target === e.currentTarget) handleWindowAction('max');
         }}
-        className="h-11 shrink-0 bg-[#0F1E30] text-slate-200 flex items-center pl-2 gap-1 border-b border-[#09131F] select-none"
+        className="h-11 shrink-0 bg-[#141824] text-slate-200 flex items-center pl-2.5 gap-1.5 border-b border-[#0B0E17] select-none"
       >
         <button
           type="button"
           onClick={() => {setCollapsed(v=>!v); setActiveTopTab('vaults');}}
-          className="w-7 h-7 flex items-center justify-center rounded-md text-slate-400 hover:bg-[#1E334D] hover:text-white shrink-0"
+          className="w-7 h-7 flex items-center justify-center rounded-lg text-slate-400 hover:bg-[#22283A] hover:text-white shrink-0"
           title="展开或收起侧栏"
         >
           <Menu className="w-4 h-4" />
@@ -1371,41 +1371,41 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
 
         <button
           onClick={() => setActiveTopTab('vaults')}
-          className={`flex items-center gap-1.5 px-3 h-7 rounded-md text-xs font-medium transition shrink-0 ${
-            activeTopTab === 'vaults' ? 'bg-[#213650] text-white' : 'text-slate-400 hover:bg-[#1A2D45] hover:text-slate-200'
+          className={`flex items-center gap-1.5 px-3 h-7 rounded-lg text-xs font-medium transition shrink-0 ${
+            activeTopTab === 'vaults' ? 'bg-[#252C3F] text-white' : 'text-slate-400 hover:bg-[#1D2333] hover:text-slate-200'
           }`}
         >
-          <ShieldCheck className="w-3.5 h-3.5" /> 工作台
+          <ShieldCheck className="w-3.5 h-3.5" /> Vaults
         </button>
 
         <button
           onClick={() => showRemote('sftp')}
-          className={`flex items-center gap-1.5 px-3 h-7 rounded-md text-xs font-medium transition shrink-0 ${
-            activeTopTab === 'sftp' ? 'bg-[#213650] text-white' : 'text-slate-400 hover:bg-[#1A2D45] hover:text-slate-200'
+          className={`flex items-center gap-1.5 px-3 h-7 rounded-lg text-xs font-medium transition shrink-0 ${
+            activeTopTab === 'sftp' ? 'bg-[#252C3F] text-white' : 'text-slate-400 hover:bg-[#1D2333] hover:text-slate-200'
           }`}
         >
-          <FolderOpen className="w-3.5 h-3.5" /> 远程文件{transferIds.length>0&&<span className="h-2 w-2 bg-emerald-400 rounded-full"/>}
+          <FolderOpen className="w-3.5 h-3.5" /> SFTP{transferIds.length>0&&<span className="h-2 w-2 bg-emerald-400 rounded-full"/>}
         </button>
-        {recoveryCount>0&&<button className="shrink-0 rounded-md px-2 h-7 text-xs text-amber-200 bg-amber-400/10 hover:bg-amber-400/20"
+        {recoveryCount>0&&<button className="shrink-0 rounded-lg px-2 h-7 text-xs text-amber-200 bg-amber-400/10 hover:bg-amber-400/20"
           onClick={()=>setRecoveryOpen(true)} title="传输恢复中心">断点 {recoveryCount}</button>}
 
         <button
           onClick={() => showRemote('pubkeys')}
-          className={`flex items-center gap-1.5 px-3 h-7 rounded-md text-xs font-medium transition shrink-0 ${
-            activeTopTab === 'pubkeys' ? 'bg-[#213650] text-white' : 'text-slate-400 hover:bg-[#1A2D45] hover:text-slate-200'
+          className={`flex items-center gap-1.5 px-3 h-7 rounded-lg text-xs font-medium transition shrink-0 ${
+            activeTopTab === 'pubkeys' ? 'bg-[#252C3F] text-white' : 'text-slate-400 hover:bg-[#1D2333] hover:text-slate-200'
           }`}
         >
-          <KeyRound className="w-3.5 h-3.5" /> 公钥管理
+          <KeyRound className="w-3.5 h-3.5" /> Pubkeys
         </button>
 
-        <div className="w-px h-4 bg-slate-700/80 mx-1 shrink-0" />
+        <div className="w-px h-4 bg-slate-700/70 mx-0.5 shrink-0" />
 
         <div
           data-tauri-drag-region
           onDoubleClick={(e) => {
             if (e.target === e.currentTarget) handleWindowAction('max');
           }}
-          className="no-scrollbar flex items-center gap-1 overflow-x-auto overflow-y-hidden flex-1 min-w-0 h-full"
+          className="no-scrollbar flex items-center gap-1.5 overflow-x-auto overflow-y-hidden flex-1 min-w-0 h-full"
         >
           {openTabs.map((t, index) => (
             <div
@@ -1418,8 +1418,8 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
                 setTabMenu({ tabId: t.id, x: e.clientX, y: e.clientY });
               }}
               title="右键可关闭左侧 / 右侧 / 全部标签页"
-              className={`group flex items-center gap-2 px-3 h-7 rounded-md text-xs cursor-pointer max-w-[180px] shrink-0 transition ${
-                activeTopTab === t.id ? 'bg-[#213650] text-white' : 'text-slate-400 hover:bg-[#1A2D45] hover:text-slate-200'
+              className={`group flex items-center gap-2 px-3 h-7 rounded-lg text-xs cursor-pointer max-w-[180px] shrink-0 transition ${
+                activeTopTab === t.id ? 'bg-[#252C3F] text-white' : 'text-slate-400 hover:bg-[#1D2333] hover:text-slate-200'
               }`}
             >
               {t.kind==='host'?<Settings2 size={13}/>:<span title={tabStatuses[t.status || 'connecting']?.[0]}
@@ -1431,15 +1431,15 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
               </button>
             </div>
           ))}
-        </div>
-        <div className="flex items-center gap-1 shrink-0 mr-2">
           <button
             onClick={() => {setPaletteQuery('');setShowPalette(true);}}
             title="新建会话"
-            className="w-7 h-7 flex items-center justify-center rounded-md text-slate-400 hover:bg-[#1A2D45] hover:text-white shrink-0"
+            className="w-7 h-7 flex items-center justify-center rounded-lg text-slate-400 hover:bg-[#1D2333] hover:text-white shrink-0"
           >
             <Plus className="w-3.5 h-3.5" />
           </button>
+        </div>
+        <div className="flex items-center gap-1 shrink-0 mr-2">
           <button
             type="button"
             onClick={() => {
@@ -2914,18 +2914,15 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
         ) : (
           /* 默认 Vaults 视图：左侧白色导航 + 右侧浅灰蓝主工作区 */
           <>
-            <aside className={(collapsed?'w-16':'w-48')+' shrink-0 bg-white border-r border-slate-200 px-3 py-4 flex flex-col gap-1'}>
-            <div className="flex gap-2.5 items-center px-2 mb-5 text-base font-semibold tracking-tight">
-              <img src="/logo.png" alt="KeyDeck" className="w-7 h-7 rounded-lg shrink-0" />{!collapsed && 'KeyDeck'}
-            </div>
+            <aside className={(collapsed?'w-16':'w-48')+' shrink-0 bg-white border-r border-slate-200 px-2.5 py-3 flex flex-col gap-0.5'}>
             {sidebarItems.map(it => (
               <button key={it.key} title={it.label} onClick={()=>{setNav(it.key); if(it.key==='logs') void loadAll();}}
-                className={'flex items-center gap-3 rounded-lg py-2.5 px-3 text-[13px] font-medium '+(nav===it.key?'bg-blue-50 text-blue-700':'text-slate-600 hover:bg-slate-50')}>
-                {it.icon}{!collapsed && it.label}{it.key==='forward'&&forwardIds.length>0&&<span className="w-2 h-2 bg-emerald-500 rounded-full"/>}
+                className={'flex items-center gap-2.5 rounded-lg py-2 px-3 text-[13px] transition-colors '+(nav===it.key?'bg-slate-100 text-slate-900 font-semibold':'text-slate-600 font-medium hover:bg-slate-50 hover:text-slate-900')}>
+                {it.icon}{!collapsed && <span className="truncate">{it.label}</span>}{it.key==='forward'&&forwardIds.length>0&&<span className="w-2 h-2 bg-emerald-500 rounded-full ml-auto"/>}
               </button>
             ))}
-            <div className="mt-auto border-t pt-4 text-xs text-slate-500 px-2 flex items-center gap-2" title="数据保存在本机">
-              <ShieldCheck size={16}/>{!collapsed && '本机存储'}
+            <div className="mt-auto border-t border-slate-100 pt-3 text-xs text-slate-400 px-3 flex items-center gap-2" title="数据保存在本机">
+              <ShieldCheck size={15}/>{!collapsed && 'Local Vault'}
             </div>
             {!desktop && <button className="kd-toggle" onClick={()=>askConfirm({title:'退出登录',message:'终端、端口转发和传输任务都将中断。',confirmText:'退出',onConfirm:logout})}>退出{!collapsed && '登录'}</button>}
           </aside>
