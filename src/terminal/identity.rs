@@ -248,6 +248,37 @@ pub(crate) fn managed_key(
     Ok(key)
 }
 
+#[cfg(windows)]
+fn restrict_temp_key_permissions(path: &std::path::Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let windows = std::env::var_os("SystemRoot").ok_or("无法定位 Windows 系统目录")?;
+    let icacls = std::path::PathBuf::from(windows)
+        .join("System32")
+        .join("icacls.exe");
+    let user = std::env::var("USERNAME").map_err(|_| "无法读取当前 Windows 用户名")?;
+    let grant = format!("{user}:(F)");
+    let status = std::process::Command::new(icacls)
+        .arg(path)
+        .args(["/inheritance:r", "/grant:r", &grant])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|_| "无法设置临时密钥文件权限")?;
+    if !status.success() {
+        return Err("设置临时密钥文件权限失败".into());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn restrict_temp_key_permissions(path: &std::path::Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        .map_err(|_| "设置临时密钥文件权限失败".into())
+}
+
 fn stage_key(key: PrivateKey) -> Result<(NamedTempFile, String), String> {
     let phrase = random_token(32);
     let pem = key
@@ -255,7 +286,9 @@ fn stage_key(key: PrivateKey) -> Result<(NamedTempFile, String), String> {
         .and_then(|k| k.to_openssh(LineEnding::LF))
         .map_err(|_| "无法创建临时加密身份")?;
     let mut file = NamedTempFile::new().map_err(|_| "无法创建临时身份文件")?;
+    restrict_temp_key_permissions(file.path())?;
     file.write_all(pem.as_bytes())
+        .and_then(|_| file.flush())
         .map_err(|_| "无法写入临时加密身份")?;
     Ok((file, phrase))
 }
