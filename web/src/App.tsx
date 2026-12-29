@@ -140,6 +140,7 @@ const AUDIT_ACTION_LABELS: Record<string, string> = {
   'server.ssh_policy_rollback': '回滚 SSHD 策略',
   'group.rename': '重命名分组',
   'key.create': '创建托管密钥',
+  'key.import': '粘贴导入托管密钥',
   'key.delete': '删除托管密钥',
   'key.reveal': '查看托管密钥',
   'key.extend': '延长临时密钥',
@@ -379,6 +380,13 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
   const [newKeyType, setNewKeyType] = useState('ssh_ed25519');
   const [newKeyHours, setNewKeyHours] = useState('24');
   const [newKeyNote, setNewKeyNote] = useState('');
+  const [showImportKeyModal, setShowImportKeyModal] = useState(false);
+  const [impKeyName, setImpKeyName] = useState('');
+  const [impKeySecret, setImpKeySecret] = useState('');
+  const [impKeyHours, setImpKeyHours] = useState('0');
+  const [impKeyNote, setImpKeyNote] = useState('');
+  const [impKeyError, setImpKeyError] = useState('');
+  const [impKeyBusy, setImpKeyBusy] = useState(false);
   const [exportedFilename, setExportedFilename] = useState('keydeck-backup.kdbak');
   const [revealedSecret, setRevealedSecret] = useState<{ name: string; secret: string } | null>(null);
   const [copyAiModal, setCopyAiModal] = useState<{ key: KeyItem; serverId: string; busy: boolean } | null>(null);
@@ -1007,11 +1015,16 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
         if (!availableKeys.some(k=> k.id===nhKeyId)) { setNhError('请选择一个托管密钥，或切换密钥来源'); return; }
         keyId = nhKeyId;
       } else if (nhKeySource === 'local' || nhKeySource === 'custom') {
-        if (!nhIdentityPath.trim()) {
+        const trimmedPath = nhIdentityPath.trim();
+        if (!trimmedPath) {
           setNhError(nhKeySource === 'local' ? '请选择一个本机密钥，或切换为系统默认' : '请填写私钥文件路径');
           return;
         }
-        identityPath = nhIdentityPath.trim();
+        if (/BEGIN\s+.*PRIVATE\s+KEY/i.test(trimmedPath) || /[\r\n]/.test(trimmedPath)) {
+          setNhError('这里应填写本机私钥文件路径（如 C:\\Users\\...\\.ssh\\id_ed25519），不能直接粘贴私钥内容。如需直接粘贴私钥，请先到「密钥与身份 → 托管密钥 → 粘贴导入私钥」入库，再选择「托管密钥」。');
+          return;
+        }
+        identityPath = trimmedPath;
       }
     }
 
@@ -2960,7 +2973,23 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
             {nav === 'keychain' && (
                 <div className="flex-1 overflow-y-auto p-6 grid grid-cols-1 lg:grid-cols-2 gap-5">
                   <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4 h-fit">
-                    <div className="text-sm font-semibold">托管密钥</div>
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="text-sm font-semibold">托管密钥</div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setImpKeyName('');
+                          setImpKeySecret('');
+                          setImpKeyHours('0');
+                          setImpKeyNote('');
+                          setImpKeyError('');
+                          setShowImportKeyModal(true);
+                        }}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-medium text-slate-700"
+                      >
+                        <Upload className="w-3.5 h-3.5 text-[#1A85FF]" /> 粘贴导入私钥
+                      </button>
+                    </div>
                   <p className="text-xs leading-5 bg-amber-50 text-amber-900 p-3 rounded-lg">有效期只控制 KeyDeck 本机凭据。已部署的公钥需在目标服务器单独撤销。请在“公钥管理”中扫描并核实。</p>
                     <form
                       onSubmit={async (e) => {
@@ -4794,6 +4823,116 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
               <button onClick={confirmSaveFile} className="px-3.5 py-1.5 rounded-lg bg-[#1A85FF] text-white font-medium">确认备份并保存</button>
             </div>
           </div>
+        </div>
+      )}
+
+      {showImportKeyModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40">
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (impKeyBusy) return;
+              setImpKeyError('');
+              setImpKeyBusy(true);
+              try {
+                const r = await apiFetch<{ name: string }>('/api/v1/keys/import', {
+                  method: 'POST',
+                  body: JSON.stringify({
+                    name: impKeyName.trim(),
+                    private_key: impKeySecret,
+                    expires_in_hours: Number(impKeyHours) || 0,
+                    note: impKeyNote.trim(),
+                  }),
+                });
+                setShowImportKeyModal(false);
+                setImpKeySecret('');
+                notify(`已加密导入托管密钥「${r.name}」，可在主机设置中直接选用`);
+                loadAll();
+              } catch (err: any) {
+                setImpKeyError(err.message || '导入失败，请确认粘贴的是未加密的 OpenSSH Ed25519 私钥');
+              } finally {
+                setImpKeyBusy(false);
+              }
+            }}
+            className="w-full max-w-lg bg-white rounded-xl p-5 space-y-3 shadow-xl text-xs"
+          >
+            <div className="flex justify-between items-center">
+              <span className="text-sm font-semibold text-slate-900">粘贴导入私钥到托管密钥库</span>
+              <button type="button" disabled={impKeyBusy} onClick={() => { setImpKeySecret(''); setShowImportKeyModal(false); }}>
+                <X className="w-4 h-4 text-slate-400" />
+              </button>
+            </div>
+            <p className="text-slate-500 leading-5">
+              支持直接粘贴未加密的 OpenSSH Ed25519 私钥原文（<span className="mono">-----BEGIN OPENSSH PRIVATE KEY-----</span>）。导入后会加密存入本机数据库，无需手动建文件，编辑主机时选择「托管密钥」即可直连。
+            </p>
+            {impKeyError && (
+              <div className="px-3 py-2 rounded-lg bg-red-50 border border-red-200 text-red-700 leading-5">
+                {impKeyError}
+              </div>
+            )}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              <div className="sm:col-span-2 space-y-1">
+                <label className="text-slate-600 font-medium">密钥名称</label>
+                <input
+                  value={impKeyName}
+                  onChange={(e) => setImpKeyName(e.target.value)}
+                  required
+                  maxLength={64}
+                  placeholder="例如：31.97.131.124-Termius"
+                  className="w-full px-3 py-2 rounded-lg border border-slate-200 outline-none focus:border-[#1A85FF]"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-slate-600 font-medium">本机有效期</label>
+                <select
+                  value={impKeyHours}
+                  onChange={(e) => setImpKeyHours(e.target.value)}
+                  className="w-full px-2.5 py-2 rounded-lg border border-slate-200 bg-white"
+                >
+                  <option value="0">长期有效</option>
+                  <option value="24">24 小时</option>
+                  <option value="168">7 天</option>
+                </select>
+              </div>
+            </div>
+            <div className="space-y-1">
+              <label className="text-slate-600 font-medium">私钥原文</label>
+              <textarea
+                rows={7}
+                value={impKeySecret}
+                onChange={(e) => setImpKeySecret(e.target.value)}
+                required
+                placeholder={"-----BEGIN OPENSSH PRIVATE KEY-----\n...\n-----END OPENSSH PRIVATE KEY-----"}
+                className="mono w-full p-2.5 rounded-lg border border-slate-200 bg-slate-50 focus:bg-white focus:border-[#1A85FF] outline-none"
+              />
+            </div>
+            <div className="space-y-1">
+              <label className="text-slate-600 font-medium">备注（选填）</label>
+              <input
+                value={impKeyNote}
+                onChange={(e) => setImpKeyNote(e.target.value)}
+                placeholder="例如：从 Termius 导出的服务器私钥"
+                className="w-full px-3 py-2 rounded-lg border border-slate-200 outline-none focus:border-[#1A85FF]"
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                disabled={impKeyBusy}
+                onClick={() => { setImpKeySecret(''); setShowImportKeyModal(false); }}
+                className="px-3 py-1.5 rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-50"
+              >
+                取消
+              </button>
+              <button
+                type="submit"
+                disabled={impKeyBusy}
+                className="px-4 py-1.5 rounded-lg bg-[#1A85FF] hover:bg-[#1474E6] text-white font-medium disabled:opacity-50"
+              >
+                {impKeyBusy ? '导入中…' : '加密导入'}
+              </button>
+            </div>
+          </form>
         </div>
       )}
 

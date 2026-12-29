@@ -64,6 +64,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/edit-locks/:token", delete(release_edit_lock))
         // Keys
         .route("/api/v1/keys", get(list_keys).post(create_key))
+        .route("/api/v1/keys/import", post(import_pasted_key))
         .route("/api/v1/keys/:id", get(get_key).delete(delete_key))
         .route("/api/v1/keys/:id/reveal", post(reveal_key))
         .route("/api/v1/keys/:id/extend", post(extend_key))
@@ -695,6 +696,94 @@ async fn generate_local_key(
 #[derive(Deserialize)]
 struct LocalKeyNameReq {
     name: String,
+}
+
+#[derive(Deserialize)]
+struct ImportPastedKeyReq {
+    name: String,
+    private_key: String,
+    #[serde(default)]
+    expires_in_hours: Option<i64>,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+fn normalize_pasted_openssh_pem(input: &str) -> String {
+    const HEADER: &str = "-----BEGIN OPENSSH PRIVATE KEY-----";
+    const FOOTER: &str = "-----END OPENSSH PRIVATE KEY-----";
+    let unix = input.replace("\r\n", "\n").replace('\r', "\n");
+    let trimmed = unix.trim();
+    if let (Some(h_idx), Some(f_idx)) = (trimmed.find(HEADER), trimmed.rfind(FOOTER)) {
+        if f_idx > h_idx {
+            let body_raw = &trimmed[h_idx + HEADER.len()..f_idx];
+            let compact: String = body_raw.chars().filter(|c| !c.is_whitespace()).collect();
+            if !compact.is_empty() {
+                let mut out = String::with_capacity(compact.len() + 128);
+                out.push_str(HEADER);
+                out.push('\n');
+                for chunk in compact.as_bytes().chunks(70) {
+                    if let Ok(s) = std::str::from_utf8(chunk) {
+                        out.push_str(s);
+                        out.push('\n');
+                    }
+                }
+                out.push_str(FOOTER);
+                out.push('\n');
+                return out;
+            }
+        }
+    }
+    let cleaned: Vec<&str> = trimmed.lines().map(|l| l.trim()).collect();
+    format!("{}\n", cleaned.join("\n"))
+}
+
+async fn import_pasted_key(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ImportPastedKeyReq>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let user = require_user(&state, &headers)?;
+    let name = req.name.trim();
+    if name.is_empty() || name.chars().count() > 64 {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "密钥名称长度需在 1 到 64 个字符之间"));
+    }
+    let raw = req.private_key.trim();
+    if raw.is_empty() || raw.len() > 32 * 1024 {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "请粘贴有效的 OpenSSH 私钥内容"));
+    }
+    let normalized = normalize_pasted_openssh_pem(raw);
+    let key = crate::terminal::identity::parse_managed_key(&normalized)
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
+    let pub_text = key
+        .public_key()
+        .to_openssh()
+        .map_err(|_| err_resp(StatusCode::BAD_REQUEST, "无法从私钥生成对应公钥"))?;
+    let fp = key.public_key().fingerprint(ssh_key::HashAlg::Sha256).to_string();
+    let secret_enc = state
+        .crypto
+        .encrypt(&normalized)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let id = uuid::Uuid::new_v4().to_string();
+    let now = Utc::now();
+    let hours = req.expires_in_hours.unwrap_or(0);
+    let is_temp = hours > 0;
+    let expires_at = if is_temp {
+        Some((now + Duration::hours(hours.clamp(1, 24 * 365))).to_rfc3339())
+    } else {
+        None
+    };
+    let now_s = now.to_rfc3339();
+    let masked = mask_secret(&normalized);
+    let note = req.note.unwrap_or_default().trim().to_string();
+    let conn = state.db.lock().map_err(|_| err_resp(StatusCode::INTERNAL_SERVER_ERROR, "db error"))?;
+    conn.execute(
+        "INSERT INTO keys (id, name, key_type, is_temporary, secret_enc, public_content, masked_preview, fingerprint, status, expires_at, tags, note, created_by, created_at, updated_at)
+         VALUES (?1, ?2, 'ssh_ed25519', ?3, ?4, ?5, ?6, ?7, 'active', ?8, '[\"imported\"]', ?9, ?10, ?11, ?11)",
+        params![id, name, if is_temp { 1 } else { 0 }, secret_enc, pub_text, masked, fp, expires_at, note, user.id, now_s],
+    )
+    .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    audit::record(&conn, Some(user.id), "127.0.0.1", "key.import", name, "success", json!({ "fingerprint": fp }));
+    Ok(Json(json!({ "id": id, "name": name, "fingerprint": fp })))
 }
 
 async fn import_local_key(
