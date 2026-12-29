@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { ArrowRight, Clock, Copy, Download, Folder, FolderOpen, KeyRound, LayoutGrid, List, Pencil, Pin, Plus, RefreshCw, Search, Server, Settings2, Star, Terminal, Trash2, X } from 'lucide-react';
+import { ArrowRight, Clock, Download, Folder, FolderOpen, KeyRound, LayoutGrid, List, Pencil, Pin, Plus, RefreshCw, Search, Server, Settings2, Star, Terminal, Trash2, X } from 'lucide-react';
 import type { ServerItem, SnippetItem } from './api';
 
 export function endpoint(s: ServerItem) {
@@ -35,7 +35,6 @@ interface HostsProps {
   manage:(s:ServerItem)=>void;
   openSftp?:(s:ServerItem)=>void;
   openPubkeys?:(s:ServerItem)=>void;
-  copySsh?:(s:ServerItem)=>void;
   remove?:(s:ServerItem)=>void;
   pin:(s:ServerItem)=>void;
   local:()=>void;
@@ -208,15 +207,6 @@ export function Hosts(p: HostsProps) {
             className="w-full px-3 py-1.5 text-left hover:bg-slate-100 flex items-center gap-2"
           >
             <FolderOpen size={14} className="text-slate-400" /> 打开 SFTP
-          </button>
-        )}
-        {p.copySsh && (
-          <button
-            type="button"
-            onClick={() => { const s = ctxMenu.server; setCtxMenu(null); p.copySsh?.(s); }}
-            className="w-full px-3 py-1.5 text-left hover:bg-slate-100 flex items-center gap-2"
-          >
-            <Copy size={14} className="text-slate-400" /> 复制 SSH 命令
           </button>
         )}
         {p.openPubkeys && (

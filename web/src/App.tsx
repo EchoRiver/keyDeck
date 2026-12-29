@@ -43,6 +43,7 @@ import { AccessGate, desktop } from './AccessGate';
 import { HostIdentity } from './HostIdentity';
 import { Hosts, SessionPicker, endpoint, matchesHost, parseTarget, environment, type Target } from './Hosts';
 import { Workspaces } from './Workspaces';
+import { KeychainView } from './KeychainView';
 import type { SessionLayout } from './terminalModel';
 import { SplitTerminal } from './SplitTerminal';
 import { ServerPicker } from './ServerPicker';
@@ -141,6 +142,7 @@ const AUDIT_ACTION_LABELS: Record<string, string> = {
   'group.rename': '重命名分组',
   'key.create': '创建托管密钥',
   'key.import': '粘贴导入托管密钥',
+  'key.update': '编辑托管密钥',
   'key.delete': '删除托管密钥',
   'key.reveal': '查看托管密钥',
   'key.extend': '延长临时密钥',
@@ -387,6 +389,7 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
   const [impKeyNote, setImpKeyNote] = useState('');
   const [impKeyError, setImpKeyError] = useState('');
   const [impKeyBusy, setImpKeyBusy] = useState(false);
+  const [editKeyModal, setEditKeyModal] = useState<{ id: string; name: string; note: string; busy: boolean } | null>(null);
   const [exportedFilename, setExportedFilename] = useState('keydeck-backup.kdbak');
   const [revealedSecret, setRevealedSecret] = useState<{ name: string; secret: string } | null>(null);
   const [copyAiModal, setCopyAiModal] = useState<{ key: KeyItem; serverId: string; busy: boolean } | null>(null);
@@ -1671,15 +1674,6 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
                 </button>
                 <button
                   onClick={async () => {
-                    try { const r = await apiFetch<{ text: string }>(`/api/v1/servers/${activeHost.id}/copy?format=ssh`);
-                    await copyText(r.text, '已复制 SSH 命令'); } catch (err:any) {notify(err.message);}
-                  }}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-medium"
-                >
-                  <Copy className="w-3.5 h-3.5" /> 复制 SSH
-                </button>
-                <button
-                  onClick={async () => {
                     try { const r = await apiFetch<{ message: string }>(`/api/v1/servers/${activeHost.id}/test`, { method: 'POST' });
                     notify(activeHost.name+' · '+r.message); } catch(err:any){notify(err.message);}
                   }}
@@ -2945,13 +2939,6 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
               add={openNewHostModal} edit={openEditHostModal} connect={openTerminalTab} manage={openHostTab}
               openSftp={s => { setSelectedHostId(s.id); setLegacyFiles(false); setActiveTopTab('sftp'); }}
               openPubkeys={s => { setSelectedHostId(s.id); setHostSubTab('keys'); setActiveTopTab('pubkeys'); }}
-              copySsh={s => {
-                const host = s.host.includes(':') && !s.host.startsWith('[') ? '[' + s.host + ']' : s.host;
-                const port = s.port === 22 ? '' : ' -p ' + s.port;
-                const idPath = s.identity_file_path?.trim();
-                const idFlag = idPath ? ' -i ' + (/\s/.test(idPath) ? `"${idPath}"` : idPath) : '';
-                void copyText('ssh' + idFlag + port + ' ' + s.username + '@' + host, '已复制 SSH 连接命令');
-              }}
               remove={handleDeleteHost}
               pin={async s=>{
                 try{
@@ -2971,354 +2958,35 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
               env={envFilter} setEnv={setEnvFilter} clear={clearFilters} retry={loadAll}
               openPicker={()=>{setPaletteQuery(searchText);setShowPalette(true);}} error={hostError} loading={loadingHosts} recent={recent} color={hostColor}/>}
             {nav === 'keychain' && (
-                <div className="flex-1 overflow-y-auto p-6 grid grid-cols-1 lg:grid-cols-2 gap-5">
-                  <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4 h-fit">
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="text-sm font-semibold">托管密钥</div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setImpKeyName('');
-                          setImpKeySecret('');
-                          setImpKeyHours('0');
-                          setImpKeyNote('');
-                          setImpKeyError('');
-                          setShowImportKeyModal(true);
-                        }}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-medium text-slate-700"
-                      >
-                        <Upload className="w-3.5 h-3.5 text-[#1A85FF]" /> 粘贴导入私钥
-                      </button>
-                    </div>
-                  <p className="text-xs leading-5 bg-amber-50 text-amber-900 p-3 rounded-lg">有效期只控制 KeyDeck 本机凭据。已部署的公钥需在目标服务器单独撤销。请在“公钥管理”中扫描并核实。</p>
-                    <form
-                      onSubmit={async (e) => {
-                        e.preventDefault();
-                        try {
-                          await apiFetch('/api/v1/keys', {
-                            method: 'POST',
-                            body: JSON.stringify({
-                              name: newKeyName,
-                              key_type: newKeyType,
-                              is_temporary: Number(newKeyHours) > 0,
-                              expires_in_hours: Number(newKeyHours) || null,
-                              note: newKeyNote.trim(),
-                            }),
-                          });
-                          setNewKeyName('');
-                          setNewKeyNote('');
-                          notify('已生成密钥');
-                          loadAll();
-                        } catch (err: any) {
-                          notify(err.message || '生成密钥失败');
-                        }
-                      }}
-                      className="space-y-2 text-xs"
-                    >
-                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                        <input value={newKeyName} onChange={(e) => setNewKeyName(e.target.value)} required placeholder="名称" className="px-2.5 py-1.5 rounded-lg border border-slate-200" />
-                        <select value={newKeyType} onChange={(e) => setNewKeyType(e.target.value)} className="px-2 py-1.5 rounded-lg border border-slate-200">
-                          <option value="api_key">API Key</option>
-                          <option value="secret">Secret</option>
-                          <option value="ssh_ed25519">SSH Ed25519</option>
-                        </select>
-                        <select value={newKeyHours} onChange={(e) => setNewKeyHours(e.target.value)} className="px-2 py-1.5 rounded-lg border border-slate-200">
-                          <option value="24">24 小时</option>
-                          <option value="168">7 天</option>
-                          <option value="0">长期有效</option>
-                        </select>
-                        <button type="submit" className="px-3 py-1.5 rounded-lg bg-[#1A85FF] text-white font-medium">生成</button>
-                      </div>
-                      <input
-                        value={newKeyNote}
-                        onChange={(e) => setNewKeyNote(e.target.value)}
-                        placeholder="备注（选填，例如：临时排查 Nginx 服务）"
-                        className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200"
-                      />
-                    </form>
-                    {keys.length > 0 && (
-                      <div className="flex items-center gap-2 text-xs">
-                        <div className="relative flex-1 min-w-0">
-                          <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                          <input
-                            value={managedKeyQuery}
-                            onChange={(e) => setManagedKeyQuery(e.target.value)}
-                            placeholder="搜索名称、类型、指纹或备注..."
-                            className="w-full pl-8 pr-7 py-1.5 rounded-lg bg-slate-50 border border-slate-200 focus:bg-white focus:border-[#1A85FF] outline-none"
-                          />
-                          {managedKeyQuery && (
-                            <button
-                              type="button"
-                              onClick={() => setManagedKeyQuery('')}
-                              className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
-                            >
-                              <X className="w-3.5 h-3.5" />
-                            </button>
-                          )}
-                        </div>
-                        <span className="text-slate-400 shrink-0">{keys.length} 把</span>
-                      </div>
-                    )}
-                    <div className="divide-y divide-slate-100 text-xs max-h-[480px] overflow-y-auto pr-1">
-                      {(() => {
-                        const q = managedKeyQuery.trim().toLowerCase();
-                        const shownKeys = q
-                          ? keys.filter((k) =>
-                              [k.name, k.key_type, k.fingerprint, k.masked_preview, k.note]
-                                .join(' ')
-                                .toLowerCase()
-                                .includes(q)
-                            )
-                          : keys;
-                        if (!shownKeys.length) {
-                          return (
-                            <div className="py-8 text-center text-slate-400">
-                              {keys.length ? '没有匹配的托管密钥' : '暂无托管密钥'}
-                            </div>
-                          );
-                        }
-                        return shownKeys.map((k) => {
-                        const inactive = k.status !== 'active' || Boolean(k.expires_at && Date.parse(k.expires_at) <= Date.now());
-                        const menuOpen = openKeyMenu?.key.id === k.id;
-                        return (
-                        <div key={k.id} className="py-2.5 flex items-center justify-between gap-3">
-                          <div className="min-w-0">
-                            <div className="font-medium text-slate-900">
-                              {k.name}{' '}
-                              <span className={k.status === 'active' ? 'text-emerald-600' : 'text-red-500'}>{({active:'有效',expired:'本机已过期',revoked:'本机已撤销'} as Record<string,string>)[k.status] || k.status}</span>
-                            </div>
-                            <div className="mono text-slate-500 truncate">{k.masked_preview}</div>
-                            <div className="text-xs text-slate-500 mt-1">{k.key_type} · {k.expires_at ? new Date(k.expires_at).toLocaleString()+' 到期':'长期有效'}</div>
-                            {k.note && <div className="text-[11px] text-slate-500 mt-0.5 truncate">备注：{k.note}</div>}
-                          </div>
-                          <button
-                            type="button"
-                            aria-expanded={menuOpen}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              if (menuOpen) {
-                                setOpenKeyMenu(null);
-                                return;
-                              }
-                              const rect = e.currentTarget.getBoundingClientRect();
-                              const menuW = 148;
-                              const menuH = k.public_content ? 184 : 84;
-                              const x = Math.max(8, Math.min(rect.right - menuW, window.innerWidth - menuW - 8));
-                              const y = rect.bottom + 6 + menuH > window.innerHeight
-                                ? Math.max(8, rect.top - menuH - 6)
-                                : rect.bottom + 6;
-                              setOpenKeyMenu({ key: k, x, y });
-                            }}
-                            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium shrink-0 transition-colors ${
-                              menuOpen
-                                ? 'bg-slate-200/90 text-slate-900'
-                                : 'bg-slate-100 text-slate-700 hover:bg-slate-200/70 hover:text-slate-900'
-                            }`}
-                          >
-                            <span>操作</span>
-                            <ChevronDown className={`w-3.5 h-3.5 text-slate-500 transition-transform duration-150 ${menuOpen ? 'rotate-180' : ''}`} />
-                          </button>
-                        </div>
-                        );
-                      });
-                      })()}
-                    </div>
-                  </div>
-
-                  <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4 h-fit">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-sm font-semibold">本机密钥目录</span>
-                      <div className="flex items-center gap-2 min-w-0">
-                        <span className="mono text-xs text-slate-400 truncate max-w-[180px]" title={localKeysDir}>{localKeysDir}</span>
-                        <button
-                          type="button"
-                          disabled={localKeysRefreshing}
-                          onClick={refreshLocalKeys}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-medium text-slate-700 shrink-0 disabled:opacity-50"
-                          title="重新扫描"
-                        >
-                          <RefreshCw className={`w-3 h-3 ${localKeysRefreshing ? 'animate-spin' : ''}`} />
-                          {localKeysRefreshing ? '扫描中' : '刷新'}
-                        </button>
-                      </div>
-                    </div>
-                    <form
-                      onSubmit={async (e) => {
-                        e.preventDefault();
-                        const makeSmartName = (purpose = 'ssh') => {
-                          const d = new Date();
-                          const ymd = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
-                          const base = `id_${genLocalAlgo}_${purpose}_${ymd}`;
-                          const existing = new Set(localKeys.map((k) => k.name.toLowerCase()));
-                          if (!existing.has(base.toLowerCase())) return base;
-                          let idx = 2;
-                          while (existing.has(`${base}_${idx}`.toLowerCase())) idx += 1;
-                          return `${base}_${idx}`;
-                        };
-                        const finalName = genLocalName.trim() || makeSmartName('key');
-                        try {
-                          const r = await apiFetch<{ name: string }>('/api/v1/local-keys/generate', {
-                            method: 'POST',
-                            body: JSON.stringify({ name: finalName, algorithm: genLocalAlgo, comment: genLocalComment }),
-                          });
-                          setGenLocalName(''); setGenLocalComment(''); notify(`已生成 ${r.name}`); loadAll();
-                        } catch (err: any) { notify(err.message); }
-                      }}
-                      className="space-y-2 text-xs"
-                    >
-                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                        <input value={genLocalName} onChange={(e) => setGenLocalName(e.target.value)} placeholder="名称（留空自动生成）" className="mono px-2.5 py-1.5 rounded-lg border border-slate-200 outline-none focus:border-[#1A85FF]" />
-                        <select value={genLocalAlgo} onChange={(e) => setGenLocalAlgo(e.target.value)} className="px-2 py-1.5 rounded-lg border border-slate-200 bg-white">
-                          <option value="ed25519">Ed25519</option>
-                          <option value="rsa">RSA</option>
-                        </select>
-                        <input value={genLocalComment} onChange={(e) => setGenLocalComment(e.target.value)} placeholder="备注（选填）" className="px-2.5 py-1.5 rounded-lg border border-slate-200 outline-none focus:border-[#1A85FF]" />
-                        <button type="submit" className="px-3 py-1.5 rounded-lg bg-[#1A85FF] hover:bg-[#1474E6] text-white font-medium">生成</button>
-                      </div>
-                      <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                        <span className="text-slate-400">按用途命名：</span>
-                        {([
-                          ['server', '服务器', '服务器 SSH 登录'],
-                          ['github', 'GitHub', 'GitHub 代码拉取'],
-                          ['deploy', '部署', '自动化部署发布'],
-                          ['ai', 'AI 临时', 'AI 临时排查'],
-                        ] as const).map(([slug, label, noteHint]) => (
-                          <button
-                            key={slug}
-                            type="button"
-                            onClick={() => {
-                              const d = new Date();
-                              const ymd = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
-                              const base = `id_${genLocalAlgo}_${slug}_${ymd}`;
-                              const existing = new Set(localKeys.map((k) => k.name.toLowerCase()));
-                              let candidate = base;
-                              let idx = 2;
-                              while (existing.has(candidate.toLowerCase())) {
-                                candidate = `${base}_${idx}`;
-                                idx += 1;
-                              }
-                              setGenLocalName(candidate);
-                              if (!genLocalComment.trim()) setGenLocalComment(noteHint);
-                            }}
-                            className="px-2 py-0.5 rounded-md border border-slate-200 bg-slate-50 hover:border-[#1A85FF] hover:text-[#0B5ED7] text-slate-600 transition"
-                          >
-                            {label}
-                          </button>
-                        ))}
-                      </div>
-                    </form>
-                    {localKeys.length > 0 && (() => {
-                      const usedCount = localKeys.filter((lk) => {
-                        const fp = joinLocalKeyPath(localKeysDir, lk.name).toLowerCase();
-                        return servers.some((s) => s.identity_file_path && s.identity_file_path.toLowerCase() === fp);
-                      }).length;
-                      const unusedCount = localKeys.length - usedCount;
-                      return (
-                        <div className="flex flex-wrap items-center gap-2 text-xs">
-                          <div className="relative flex-1 min-w-[160px]">
-                            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                            <input
-                              value={localKeyQuery}
-                              onChange={(e) => setLocalKeyQuery(e.target.value)}
-                              placeholder="搜索密钥名、指纹、主机名或 IP..."
-                              className="w-full pl-8 pr-7 py-1.5 rounded-lg bg-slate-50 border border-slate-200 focus:bg-white focus:border-[#1A85FF] outline-none"
-                            />
-                            {localKeyQuery && (
-                              <button
-                                type="button"
-                                onClick={() => setLocalKeyQuery('')}
-                                className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
-                              >
-                                <X className="w-3.5 h-3.5" />
-                              </button>
-                            )}
-                          </div>
-                          <div className="inline-flex items-center bg-slate-100 rounded-lg p-0.5 text-[11px] shrink-0">
-                            {([
-                              ['all', `全部 ${localKeys.length}`],
-                              ['used', `已关联 ${usedCount}`],
-                              ['unused', `未关联 ${unusedCount}`],
-                            ] as const).map(([val, label]) => (
-                              <button
-                                key={val}
-                                type="button"
-                                onClick={() => setLocalKeyFilter(val)}
-                                className={`px-2 py-1 rounded-md transition-colors ${
-                                  localKeyFilter === val
-                                    ? 'bg-white text-slate-900 font-medium shadow-sm'
-                                    : 'text-slate-500 hover:text-slate-800'
-                                }`}
-                              >
-                                {label}
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-                      );
-                    })()}
-                    <div className="divide-y divide-slate-100 text-xs max-h-[480px] overflow-y-auto pr-1">
-                      {(() => {
-                        const q = localKeyQuery.trim().toLowerCase();
-                        const rows = localKeys
-                          .map((lk) => {
-                            const fullPath = joinLocalKeyPath(localKeysDir, lk.name).toLowerCase();
-                            const usedBy = servers.filter(
-                              (s) => s.identity_file_path && s.identity_file_path.toLowerCase() === fullPath
-                            );
-                            return { lk, usedBy };
-                          })
-                          .filter(({ lk, usedBy }) => {
-                            if (localKeyFilter === 'used' && usedBy.length === 0) return false;
-                            if (localKeyFilter === 'unused' && usedBy.length > 0) return false;
-                            if (!q) return true;
-                            return [
-                              lk.name,
-                              lk.fingerprint || '',
-                              lk.comment || '',
-                              ...usedBy.map((s) => `${s.name} ${s.host}`),
-                            ]
-                              .join(' ')
-                              .toLowerCase()
-                              .includes(q);
-                          });
-                        if (!rows.length) {
-                          return (
-                            <div className="py-8 text-center text-slate-400">
-                              {localKeys.length ? '没有匹配的本机密钥' : '未扫描到本机密钥'}
-                            </div>
-                          );
-                        }
-                        return rows.map(({ lk, usedBy }) => (
-                        <div key={lk.name} className="py-2.5 flex justify-between gap-2">
-                          <div className="min-w-0">
-                            <div className="mono font-medium text-slate-900 truncate">{lk.name}</div>
-                            <div className="mono text-slate-400 truncate">{lk.fingerprint || '无公钥'}</div>
-                            {usedBy.length > 0 && (
-                              <div className="text-[11px] text-[#0B5ED7] mt-0.5 truncate">
-                                引用服务器：{usedBy.map((s) => s.name).join('、')}
-                              </div>
-                            )}
-                          </div>
-                          {lk.has_private && !keys.some(k=>k.fingerprint===lk.fingerprint && !!lk.fingerprint) &&
-                          <button
-                            type="button"
-                            title="复制一份并加密存入左侧「托管密钥」，不会改动或覆盖原文件"
-                            className="text-blue-600 hover:underline shrink-0"
-                            onClick={()=>askConfirm({title:'存入密钥库（不影响原文件）',
-                            message:'将把 '+lk.name+' 复制一份并加密存入左侧「托管密钥」，便于使用「复制给 AI」、统一备注与托管认证。本机 ~/.ssh 原文件保持不变，也不会覆盖已有密钥。仅支持未设置口令的 Ed25519 私钥。',
-                            confirmText:'确认存入',onConfirm:async()=>{
-                              try { await apiFetch('/api/v1/local-keys/import',{method:'POST',body:JSON.stringify({name:lk.name})});
-                                notify('已加密存入左侧托管密钥库');void loadAll(); }
-                              catch(e:any){notify(e.message);}
-                            }})}>存入密钥库</button>}
-                          {lk.public_content && <button onClick={() => copyText(lk.public_content!, '已复制公钥')} className="text-[#1A85FF] shrink-0">复制公钥</button>}
-                        </div>
-                      ));
-                      })()}
-                    </div>
-                  </div>
-                </div>
-              )}
+              <KeychainView
+                keys={keys}
+                localKeys={localKeys}
+                localKeysDir={localKeysDir}
+                localKeysRefreshing={localKeysRefreshing}
+                servers={servers}
+                joinLocalKeyPath={joinLocalKeyPath}
+                onRefreshLocalKeys={refreshLocalKeys}
+                onReload={loadAll}
+                onNotify={notify}
+                onCopyText={copyText}
+                onRevealKey={revealKey}
+                onCopyForAi={(k) => {
+                  const matched = servers.find((s) => s.key_id === k.id);
+                  setCopyAiModal({ key: k, serverId: matched?.id || servers[0]?.id || '', busy: false });
+                }}
+                onDeployManaged={(k) => {
+                  setDeploySource('managed');
+                  setDeployManagedKeyId(k.id);
+                  showRemote('pubkeys');
+                }}
+                onDeployLocal={(lk) => {
+                  setDeploySource('local');
+                  setDeployLocalKeyName(lk.name);
+                  showRemote('pubkeys');
+                }}
+                onAskConfirm={askConfirm}
+              />
+            )}
 
               {nav === 'snippets' && (() => {
                 const openNewSnippet = () => {
@@ -3436,7 +3104,7 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
                             暂无匹配的命令。点击左上角「+ 新建命令」创建。
                           </div>
                         ) : snippetViewMode === 'grid' ? (
-                          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3">
+                          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
                             {filteredSnippets.map((sn) => (
                               <div
                                 key={sn.id}
@@ -3446,17 +3114,17 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
                                   e.stopPropagation();
                                   setSnippetMenu({ snippet: sn, x: e.clientX, y: e.clientY });
                                 }}
-                                title={`${sn.command}\n左键复制 · 右键菜单`}
-                                className="group flex items-center gap-3 p-3 rounded-xl bg-white border border-slate-200 hover:border-slate-300 cursor-pointer transition"
+                                title={`${sn.name}\n${sn.command}\n左键复制 · 右键菜单`}
+                                className="group relative flex items-center gap-3 p-3 rounded-xl bg-white border border-slate-200 hover:border-slate-300 cursor-pointer transition"
                               >
                                 <div className="w-9 h-9 rounded-lg bg-[#0B3D91] text-white flex items-center justify-center shrink-0">
                                   <Braces className="w-4 h-4" />
                                 </div>
                                 <div className="min-w-0 flex-1">
-                                  <div className="text-xs font-semibold text-slate-900 truncate">{sn.name}</div>
-                                  <div className="mono text-[11px] text-slate-400 truncate">{sn.command}</div>
+                                  <div className="text-xs font-semibold text-slate-900 break-words leading-snug">{sn.name}</div>
+                                  <div className="mono text-[11px] text-slate-400 truncate mt-0.5">{sn.command}</div>
                                 </div>
-                                <div className="flex items-center gap-0.5 shrink-0 opacity-0 group-hover:opacity-100 transition">
+                                <div className="absolute right-2 top-1/2 -translate-y-1/2 flex items-center gap-0.5 bg-white/95 backdrop-blur-sm border border-slate-200/80 shadow-sm rounded-lg px-1 py-0.5 opacity-0 group-hover:opacity-100 transition">
                                   <button
                                     type="button"
                                     onClick={(e) => {
@@ -4633,6 +4301,16 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
                 <RefreshCw className="w-3.5 h-3.5 text-slate-400" /> 清理临时文件
               </button>
             )}
+            <button
+              type="button"
+              onClick={() => {
+                setOpenKeyMenu(null);
+                setEditKeyModal({ id: k.id, name: k.name, note: k.note || '', busy: false });
+              }}
+              className="w-full px-2.5 py-1.5 rounded-md text-left hover:bg-slate-100 flex items-center gap-2"
+            >
+              <Pencil className="w-3.5 h-3.5 text-slate-400" /> 编辑名称
+            </button>
             <div className="my-1 border-t border-slate-100" />
             <button
               type="button"
@@ -4823,6 +4501,78 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
               <button onClick={confirmSaveFile} className="px-3.5 py-1.5 rounded-lg bg-[#1A85FF] text-white font-medium">确认备份并保存</button>
             </div>
           </div>
+        </div>
+      )}
+
+      {editKeyModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40">
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (editKeyModal.busy) return;
+              setEditKeyModal((prev) => (prev ? { ...prev, busy: true } : null));
+              try {
+                const r = await apiFetch<{ name: string }>(`/api/v1/keys/${editKeyModal.id}`, {
+                  method: 'PATCH',
+                  body: JSON.stringify({
+                    name: editKeyModal.name.trim(),
+                    note: editKeyModal.note.trim(),
+                  }),
+                });
+                setEditKeyModal(null);
+                notify(`已更新密钥「${r.name}」`);
+                loadAll();
+              } catch (err: any) {
+                notify(err.message || '保存失败');
+                setEditKeyModal((prev) => (prev ? { ...prev, busy: false } : null));
+              }
+            }}
+            className="w-full max-w-sm bg-white rounded-xl p-5 space-y-3 shadow-xl text-xs"
+          >
+            <div className="flex justify-between items-center">
+              <span className="text-sm font-semibold text-slate-900">编辑托管密钥</span>
+              <button type="button" disabled={editKeyModal.busy} onClick={() => setEditKeyModal(null)}>
+                <X className="w-4 h-4 text-slate-400" />
+              </button>
+            </div>
+            <div className="space-y-1">
+              <label className="text-slate-600 font-medium">名称</label>
+              <input
+                value={editKeyModal.name}
+                onChange={(e) => setEditKeyModal((prev) => (prev ? { ...prev, name: e.target.value } : null))}
+                required
+                autoFocus
+                maxLength={64}
+                className="w-full px-3 py-2 rounded-lg border border-slate-200 outline-none focus:border-[#1A85FF]"
+              />
+            </div>
+            <div className="space-y-1">
+              <label className="text-slate-600 font-medium">备注（选填）</label>
+              <input
+                value={editKeyModal.note}
+                onChange={(e) => setEditKeyModal((prev) => (prev ? { ...prev, note: e.target.value } : null))}
+                placeholder="例如：公司生产 VPS 登录密钥"
+                className="w-full px-3 py-2 rounded-lg border border-slate-200 outline-none focus:border-[#1A85FF]"
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                disabled={editKeyModal.busy}
+                onClick={() => setEditKeyModal(null)}
+                className="px-3 py-1.5 rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-50"
+              >
+                取消
+              </button>
+              <button
+                type="submit"
+                disabled={editKeyModal.busy}
+                className="px-4 py-1.5 rounded-lg bg-[#1A85FF] hover:bg-[#1474E6] text-white font-medium disabled:opacity-50"
+              >
+                {editKeyModal.busy ? '保存中…' : '保存'}
+              </button>
+            </div>
+          </form>
         </div>
       )}
 

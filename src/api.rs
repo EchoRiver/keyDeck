@@ -65,7 +65,7 @@ pub fn build_router(state: AppState) -> Router {
         // Keys
         .route("/api/v1/keys", get(list_keys).post(create_key))
         .route("/api/v1/keys/import", post(import_pasted_key))
-        .route("/api/v1/keys/:id", get(get_key).delete(delete_key))
+        .route("/api/v1/keys/:id", get(get_key).patch(update_key).delete(delete_key))
         .route("/api/v1/keys/:id/reveal", post(reveal_key))
         .route("/api/v1/keys/:id/extend", post(extend_key))
         .route("/api/v1/keys/:id/revoke", post(revoke_key))
@@ -439,6 +439,47 @@ async fn cleanup_key_temp(
         format!("本机临时目录未发现残留文件：{fname}")
     };
     Ok(Json(json!({ "ok": true, "cleaned": cleaned, "message": msg })))
+}
+
+#[derive(Deserialize)]
+struct UpdateKeyReq {
+    name: String,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+async fn update_key(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<UpdateKeyReq>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let user = require_user(&state, &headers)?;
+    let name = req.name.trim();
+    if name.is_empty() || name.chars().count() > 64 {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "密钥名称长度需在 1 到 64 个字符之间"));
+    }
+    let note = req.note.unwrap_or_default().trim().to_string();
+    let now = Utc::now().to_rfc3339();
+    let conn = state.db.lock().map_err(|_| err_resp(StatusCode::INTERNAL_SERVER_ERROR, "db error"))?;
+    let old_name: String = conn
+        .query_row("SELECT name FROM keys WHERE id = ?1", params![id], |r| r.get(0))
+        .map_err(|_| err_resp(StatusCode::NOT_FOUND, "密钥不存在"))?;
+    conn.execute(
+        "UPDATE keys SET name = ?1, note = ?2, updated_at = ?3 WHERE id = ?4",
+        params![name, note, now, id],
+    )
+    .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    audit::record(
+        &conn,
+        Some(user.id),
+        "127.0.0.1",
+        "key.update",
+        name,
+        "success",
+        json!({ "key_id": id, "old_name": old_name }),
+    );
+    Ok(Json(json!({ "ok": true, "id": id, "name": name, "note": note })))
 }
 
 async fn delete_key(
