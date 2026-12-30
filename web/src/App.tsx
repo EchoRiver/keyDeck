@@ -35,7 +35,8 @@ import {
 } from 'lucide-react';
 import { Network, PanelsTopLeft } from 'lucide-react';
 import UpdateNotice from './UpdateNotice';
-import KeyAudit, { auditNote } from './KeyAudit';
+import { auditNote } from './KeyAudit';
+import { PubkeysView, type DeployTrigger } from './PubkeysView';
 import { PortForwards } from './PortForwards';
 import { SftpManager } from './SftpManager';
 import { RunCommand } from './RunCommand';
@@ -50,10 +51,6 @@ import { ServerPicker } from './ServerPicker';
 import {
   apiFetch,
   type AuditItem,
-  type FileBackup,
-  type FileContent,
-  type FileNode,
-  type FileRoot,
   type HistoryItem,
   type KeyItem,
   type LocalKeyItem,
@@ -63,7 +60,7 @@ import {
   type UserInfo,
 } from './api';
 
-type NavKey = 'forward' | 'workspaces' | 'hosts' | 'keychain' | 'snippets' | 'files' | 'backup' | 'logs';
+type NavKey = 'forward' | 'workspaces' | 'hosts' | 'keychain' | 'snippets' | 'backup' | 'logs';
 type AuthType = 'key' | 'password' | 'key_and_password';
 type KeySource = 'local' | 'managed' | 'custom' | 'none';
 
@@ -100,11 +97,6 @@ interface OpenTab {
   status?: string;
 }
 
-function fmtSec(sec: number) {
-  const s = Math.max(0, sec);
-  return `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
-}
-
 const HOST_COLORS = ['#0B3D91', '#E85D04', '#D90429', '#1D3557', '#2D6A4F', '#4A4E69'];
 function hostColor(name: string) {
   let h = 0;
@@ -132,6 +124,7 @@ const AUDIT_ACTION_LABELS: Record<string, string> = {
   'server.import_ssh_config': '导入 SSH Config',
   'server.deploy_key': '推送公钥',
   'server.revoke_key': '撤销公钥',
+  'server.update_key_comment': '修改公钥备注',
   'server.key_audit': '读取公钥登录日志',
   'server.key_generate': '生成远端密钥',
   'server.account_key_generate': '为账号生成密钥',
@@ -191,9 +184,6 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
   const [recent, setRecent] = useState<string[]>([]);
   const [collapsed, setCollapsed] = useState(false);
   const tabCounter = React.useRef(0);
-  const [editLockToken, setEditLockToken] = useState<string | null>(null);
-  const [lockExpiry,setLockExpiry]=useState(0);
-  const [lockSecondsLeft, setLockSecondsLeft] = useState(0);
 
   // Termius Shell navigation
   const [activeTopTab, setActiveTopTab] = useState<string>('vaults');
@@ -221,7 +211,6 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
   const [renamingGroup, setRenamingGroup] = useState<{ oldName: string; newName: string } | null>(null);
   const [tabMenu, setTabMenu] = useState<{ tabId: string; x: number; y: number } | null>(null);
   const [snippetMenu, setSnippetMenu] = useState<{ snippet: SnippetItem; x: number; y: number } | null>(null);
-  const [openKeyMenu, setOpenKeyMenu] = useState<{ key: KeyItem; x: number; y: number } | null>(null);
   const [selectedSnippetCategory, setSelectedSnippetCategory] = useState<string>('all');
   const [snCategoryOpen, setSnCategoryOpen] = useState(false);
   const restoreWorkspace=(layouts:SessionLayout[])=>{
@@ -321,6 +310,7 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
           a.action.startsWith('local_key.') ||
           a.action === 'server.deploy_key' ||
           a.action === 'server.revoke_key' ||
+          a.action === 'server.update_key_comment' ||
           a.action === 'server.key_generate' ||
           a.action === 'server.account_key_generate';
         const isFile = a.action.startsWith('sftp.') || a.action.startsWith('file.') || a.action === 'server.remote_upload';
@@ -380,18 +370,6 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
       }catch(e:any){notify(e.message);}
     }});
   }
-  const [newKeyName, setNewKeyName] = useState('');
-  const [newKeyType, setNewKeyType] = useState('ssh_ed25519');
-  const [newKeyHours, setNewKeyHours] = useState('24');
-  const [newKeyNote, setNewKeyNote] = useState('');
-  const [showImportKeyModal, setShowImportKeyModal] = useState(false);
-  const [impKeyName, setImpKeyName] = useState('');
-  const [impKeySecret, setImpKeySecret] = useState('');
-  const [impKeyHours, setImpKeyHours] = useState('0');
-  const [impKeyNote, setImpKeyNote] = useState('');
-  const [impKeyError, setImpKeyError] = useState('');
-  const [impKeyBusy, setImpKeyBusy] = useState(false);
-  const [editKeyModal, setEditKeyModal] = useState<{ id: string; name: string; note: string; busy: boolean } | null>(null);
   const [exportedFilename, setExportedFilename] = useState('keydeck-backup.kdbak');
   const [revealedSecret, setRevealedSecret] = useState<{ name: string; secret: string } | null>(null);
   const [copyAiModal, setCopyAiModal] = useState<{ key: KeyItem; serverId: string; busy: boolean } | null>(null);
@@ -464,12 +442,6 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
     window.addEventListener('keydown',key);
     return ()=>{window.clearTimeout(timer);window.removeEventListener('blur',hide);window.removeEventListener('keydown',key);};
   },[revealedSecret]);
-  const [genLocalName, setGenLocalName] = useState('');
-  const [genLocalAlgo, setGenLocalAlgo] = useState('ed25519');
-  const [genLocalComment, setGenLocalComment] = useState('');
-  const [managedKeyQuery, setManagedKeyQuery] = useState('');
-  const [localKeyQuery, setLocalKeyQuery] = useState('');
-  const [localKeyFilter, setLocalKeyFilter] = useState<'all' | 'used' | 'unused'>('all');
 
   // Host detail tab state
   const [hostSubTab, setHostSubTab] = useState<'overview' | 'files' | 'snippets' | 'keys' | 'policy'>('overview');
@@ -505,12 +477,7 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
   const [runSnippetTarget, setRunSnippetTarget] = useState<SnippetItem | null>(null);
   const [remoteKeysData, setRemoteKeysData] = useState<any>(null);
   const [remoteKeysLoading, setRemoteKeysLoading] = useState(false);
-  const [deploySource, setDeploySource] = useState<'managed' | 'local' | 'manual'>('managed');
-  const [deployManagedKeyId, setDeployManagedKeyId] = useState('');
-  const [deployLocalKeyName, setDeployLocalKeyName] = useState('');
-  const [deployManualPub, setDeployManualPub] = useState('');
-  const [deployBusy, setDeployBusy] = useState(false);
-  const [deployResult, setDeployResult] = useState<{ ok: boolean; message: string; fallbackCommand?: string } | null>(null);
+  const [deployTrigger, setDeployTrigger] = useState<DeployTrigger | null>(null);
   const [remoteAccounts, setRemoteAccounts] = useState<Array<{ username: string; uid: number; gid: number; home: string; shell: string; is_root: boolean }>>([]);
   const [remoteAccountsLoading, setRemoteAccountsLoading] = useState(false);
   const [remoteAccountsScanned, setRemoteAccountsScanned] = useState(false);
@@ -543,16 +510,6 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
   const [policyPreview, setPolicyPreview] = useState<string[]>([]);
   useEffect(()=>setPolicyPreview([]),[sshPolicy]);
 
-  // Files / SFTP
-  const [fileRoots, setFileRoots] = useState<FileRoot[]>([]);
-  const [activeRoot, setActiveRoot] = useState('');
-  const [fileEntries, setFileEntries] = useState<FileNode[]>([]);
-  const [activeFile, setActiveFile] = useState<FileContent | null>(null);
-  const [editorText, setEditorText] = useState('');
-  const [diffText, setDiffText] = useState<string | null>(null);
-  const [fileBackups, setFileBackups] = useState<FileBackup[]>([]);
-  const [showBackups, setShowBackups] = useState(false);
-
   // Backup
   const [restoreReport,setRestoreReport] = useState('');
   const [backupPass, setBackupPass] = useState('');
@@ -564,30 +521,6 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
     setToast(msg);
     window.setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 2600);
   }, []);
-
-  const isFileUnlocked = Boolean(editLockToken && lockSecondsLeft > 0 && activeFile);
-
-  useEffect(() => {
-    if (!editLockToken) return;
-    const update=()=>{
-      const seconds=Math.max(0,Math.ceil((lockExpiry-Date.now())/1000));
-      setLockSecondsLeft(seconds);
-      if (!seconds) {
-        setEditLockToken(null);
-        notify('编辑授权已到期，文件已重新锁定');
-      }
-    };
-    if (nav!=='files'||activeTopTab!=='vaults') {
-      void apiFetch('/api/v1/edit-locks/'+editLockToken,{method:'DELETE'}).catch(()=>{});
-      setEditLockToken(null);
-      setLockSecondsLeft(0);
-      setDiffText(null);
-      return;
-    }
-    update();
-    const timer=window.setInterval(update,1000);
-    return ()=>window.clearInterval(timer);
-  },[editLockToken,lockExpiry,activeTopTab,nav,notify]);
 
   useEffect(() => {
     if (!verifyUntil) { setVerifySecLeft(0); return; }
@@ -622,18 +555,11 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
       }),
       load<SnippetItem[]>('常用命令','snippets',setSnippets),
       load<HistoryItem[]>('命令记录','command-history',setHistory),
-      load<{roots: FileRoot[]}>('本机目录','files/roots', data => setFileRoots(data.roots)),
       load<AuditItem[]>('操作审计','audit-logs?limit=80',setAudits),
     ]);
     if (failed.length && id === loadId.current) notify(failed.join('、') + '加载失败，可刷新重试');
   }, [notify]);
   useEffect(() => { void loadAll(); }, [loadAll]);
-  useEffect(() => {
-    if (nav === 'files' && !activeRoot && fileRoots.length) {
-      setActiveRoot(fileRoots[0].path);
-      void openDirectory(fileRoots[0].path);
-    }
-  }, [nav, fileRoots, activeRoot]);
 
   const activeTabObj = useMemo(() => openTabs.find((t) => t.id === activeTopTab) || null, [openTabs, activeTopTab]);
   const tabLabels = useMemo(() => {
@@ -724,13 +650,11 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
     setSshPolicy({port: activeHost?.port || 22,auth_mode:'both',permit_root_login:'prohibit-password',kbd_interactive:false});
     setRemoteDragOver(false);
     setRemoteUploads([]);
-    setDeployResult(null);
-    setDeployManualPub('');
-    setDeployManagedKeyId('');
-    setDeployLocalKeyName('');
     setAccountKeyTarget(null);
     setAccountKeyResult(null);
     setRemoteKeysData(null);
+    setRemoteKeysLoading(false);
+    setRemoteAccountsLoading(false);
     setLiveSshdRaw('');
     setRemoteFiles([]);
     setRemoteParentPath(null);
@@ -753,7 +677,6 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
         })
         .catch(() => {});
     }
-    setDeployResult(null);
     setLiveSshdRaw('');
     const cachedAcc = remoteAccountsCacheRef.current[activeHost.id];
     if (cachedAcc) {
@@ -872,9 +795,9 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
   const closeTopTab=(id:string,e:React.MouseEvent)=>{e.stopPropagation();closeTabsByScope(id,'current');};
 
   useEffect(() => {
-    if (!tabMenu && !snippetMenu && !openKeyMenu) return;
-    const dismiss = () => { setTabMenu(null); setSnippetMenu(null); setOpenKeyMenu(null); };
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') { setTabMenu(null); setSnippetMenu(null); setOpenKeyMenu(null); } };
+    if (!tabMenu && !snippetMenu) return;
+    const dismiss = () => { setTabMenu(null); setSnippetMenu(null); };
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') { setTabMenu(null); setSnippetMenu(null); } };
     window.addEventListener('click', dismiss);
     window.addEventListener('contextmenu', dismiss);
     window.addEventListener('scroll', dismiss, true);
@@ -885,7 +808,7 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
       window.removeEventListener('scroll', dismiss, true);
       window.removeEventListener('keydown', onKey);
     };
-  }, [tabMenu, snippetMenu, openKeyMenu]);
+  }, [tabMenu, snippetMenu]);
 
   const openEditSnippet = (sn: SnippetItem) => {
     setEditingSnippetId(sn.id);
@@ -914,28 +837,6 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
         }
       },
     });
-  };
-
-  const toggleFileLock = async () => {
-    if (!activeFile) return notify('请先选择一个文件');
-    if (isFileUnlocked && editLockToken) {
-      await apiFetch(`/api/v1/edit-locks/${editLockToken}`, { method: 'DELETE' }).catch(() => {});
-      setEditLockToken(null);
-      setLockSecondsLeft(0);
-      notify('已恢复当前文件只读锁定');
-      return;
-    }
-    try {
-      const res = await apiFetch<{token:string;expires_at:string}>('/api/v1/edit-locks', {
-        method: 'POST',
-        body: JSON.stringify({ scope: activeFile.path }),
-      });
-      setEditLockToken(res.token);
-      setLockExpiry(Date.parse(res.expires_at));
-      notify(`已解锁「${activeFile.name}」编辑 · 到期后自动回锁`);
-    } catch (e: any) {
-      notify(e.message);
-    }
   };
 
   const copyText = async (text: string, label: string) => {
@@ -1156,68 +1057,6 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
     }
   };
 
-  const openDirectory = async (path: string) => {
-    try {
-      const tree = await apiFetch<{ entries: FileNode[] }>(`/api/v1/files/tree?path=${encodeURIComponent(path)}`);
-      setActiveRoot(path);
-      setFileEntries(tree.entries);
-    } catch (e: any) {
-      notify(e.message);
-    }
-  };
-
-  const openFile = async (path: string) => {
-    try {
-      if (editLockToken) {
-        await apiFetch(`/api/v1/edit-locks/${editLockToken}`, { method: 'DELETE' }).catch(() => {});
-        setEditLockToken(null);
-        setLockSecondsLeft(0);
-      }
-      const res = await apiFetch<FileContent>(`/api/v1/files/content?path=${encodeURIComponent(path)}`);
-      setActiveFile(res);
-      setEditorText(res.content);
-      setShowBackups(false);
-    } catch (e: any) {
-      notify(e.message);
-    }
-  };
-
-  const previewDiff = async () => {
-    if (!activeFile) return;
-    if (!editLockToken) return notify('请先解锁编辑');
-    try {
-      const res = await apiFetch<{ diff: string; has_changes: boolean }>('/api/v1/files/diff', {
-        method: 'POST',
-        body: JSON.stringify({ path: activeFile.path, content: editorText }),
-      });
-      if (!res.has_changes) return notify('文件内容没有变化');
-      setDiffText(res.diff);
-    } catch (e: any) {
-      notify(e.message);
-    }
-  };
-
-  const confirmSaveFile = async () => {
-    if (!activeFile || !editLockToken) return;
-    try {
-      await apiFetch('/api/v1/files/content', {
-        method: 'PUT',
-        editLockToken,
-        body: JSON.stringify({ path: activeFile.path, content: editorText, expected_sha256: activeFile.sha256 }),
-      });
-      setDiffText(null);
-      await apiFetch(`/api/v1/edit-locks/${editLockToken}`, { method: 'DELETE' }).catch(() => {});
-      setEditLockToken(null);
-      setLockSecondsLeft(0);
-      const refreshed = await apiFetch<FileContent>(`/api/v1/files/content?path=${encodeURIComponent(activeFile.path)}`);
-      setActiveFile(refreshed);
-      setEditorText(refreshed.content);
-      notify('已自动备份并原子写入，已自动回锁只读');
-    } catch (e: any) {
-      notify(e.message);
-    }
-  };
-
   const tabStatuses: Record<string,[string,string]> = {
     dormant:['等待手动连接','#94a3b8'],trust:['待核对主机指纹','#fbbf24'], connecting:['正在连接','#60a5fa'], auth:['等待认证','#fbbf24'], connected:['会话已就绪','#34d399'],
     open:['通道已打开，登录状态请查看终端','#38bdf8'],closed:['已断开','#94a3b8'],error:['连接异常','#fb7185'],picker:['选择会话','#cbd5e1']
@@ -1228,146 +1067,9 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
     { key: 'forward', label: 'Port Forwarding', icon: <Network size={16}/> },
     { key: 'keychain', label: 'Keychain', icon: <KeyRound className="w-4 h-4" /> },
     { key: 'snippets', label: 'Snippets', icon: <Braces className="w-4 h-4" /> },
-    { key: 'files', label: 'Local Config', icon: <FileText size={16} /> },
     { key: 'backup', label: 'Backup', icon: <Archive className="w-4 h-4" /> },
     { key: 'logs', label: 'Logs', icon: <Clock className="w-4 h-4" /> },
   ];
-
-  const renderFilesView = () => (
-    <div className="flex-1 p-5 min-h-0 flex flex-col">
-      <div className="bg-white border border-slate-200 rounded-xl overflow-hidden grid grid-cols-1 md:grid-cols-12 flex-1 min-h-[460px]">
-        <div className="md:col-span-3 border-b md:border-b-0 md:border-r border-slate-200 p-3 space-y-2 bg-slate-50/70">
-          <div className="flex items-center justify-between px-1">
-            <span className="text-xs font-semibold text-slate-500 uppercase">白名单目录</span>
-            <button onClick={() => activeRoot && openDirectory(activeRoot)} className="text-slate-400 hover:text-slate-700">
-              <RefreshCw className="w-3.5 h-3.5" />
-            </button>
-          </div>
-          <div className="space-y-1">
-            {fileRoots.length === 0 ? (
-              <div className="px-2 py-3 text-[11px] text-slate-400 space-y-2 leading-relaxed">
-                <div>未配置本机白名单目录（如需管理本机配置文件，可在 <span className="mono">config.yaml</span> 中添加 <span className="mono">files.allowed_roots</span>）。</div>
-                {servers.length > 0 && (
-                  <div className="pt-2 border-t border-slate-200 space-y-1.5">
-                    <div className="font-semibold text-slate-600">直接浏览服务器远程文件：</div>
-                    {servers.map((s) => (
-                      <button
-                        key={s.id}
-                        type="button"
-                        onClick={() => {
-                          setSelectedHostId(s.id); setLegacyFiles(false); setActiveTopTab('sftp');
-                          setHostSubTab('files');
-                        }}
-                        className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg bg-white border border-slate-200 hover:border-[#1A85FF] hover:text-[#0B5ED7] text-left text-xs font-medium text-slate-800 transition"
-                      >
-                        <Server className="w-3.5 h-3.5 text-[#1A85FF] shrink-0" />
-                        <span className="truncate">{s.name}</span>
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
-            ) : fileRoots.map((rt) => (
-              <button
-                key={rt.path}
-                onClick={() => openDirectory(rt.path)}
-                className={`w-full text-left px-2.5 py-1.5 rounded-lg text-xs mono truncate ${
-                  activeRoot === rt.path ? 'bg-white border border-slate-200 font-medium text-slate-900' : 'text-slate-600 hover:bg-white'
-                }`}
-              >
-                {rt.name}
-              </button>
-            ))}
-          </div>
-          <div className="border-t border-slate-200 pt-2 space-y-0.5">
-            {fileEntries.map((en) => (
-              <button
-                key={en.path}
-                onClick={() => (en.is_dir ? openDirectory(en.path) : openFile(en.path))}
-                className={`w-full text-left mono text-xs px-2.5 py-1.5 rounded-lg truncate ${
-                  activeFile?.path === en.path ? 'bg-[#E8F2FF] text-[#0B5ED7] font-medium' : 'text-slate-600 hover:bg-white'
-                }`}
-              >
-                {en.is_dir ? `📁 ${en.name}` : en.name}
-              </button>
-            ))}
-          </div>
-        </div>
-        <div className="md:col-span-9 flex flex-col min-w-0">
-          <div className="px-4 py-2.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 bg-white">
-            <div className="min-w-0">
-              <div className="mono text-xs font-medium text-slate-800 truncate">{activeFile?.path || '请选择左侧文件查看（默认只读）'}</div>
-              {activeFile && <div className="mono text-xs text-slate-400">{activeFile.size_bytes} B · SHA256: {activeFile.sha256.slice(0, 12)}...</div>}
-            </div>
-            {activeFile && (
-              <div className="flex flex-wrap items-center gap-2 text-xs">
-                <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border ${isFileUnlocked && !activeFile.root_read_only ? 'bg-amber-50 border-amber-300 text-amber-700' : 'bg-emerald-50 border-emerald-200 text-emerald-700'}`}>
-                  {isFileUnlocked && !activeFile.root_read_only ? <Unlock className="w-3 h-3" /> : <Lock className="w-3 h-3" />}
-                  <span className="mono">{activeFile.root_read_only ? '强制只读' : isFileUnlocked ? `编辑中 ${fmtSec(lockSecondsLeft)}` : '只读锁定'}</span>
-                </span>
-                {!activeFile.root_read_only && (
-                  <button
-                    onClick={toggleFileLock}
-                    className="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-medium"
-                  >
-                    {isFileUnlocked ? '锁定' : '解锁编辑'}
-                  </button>
-                )}
-                <button
-                  onClick={async () => {
-                    const list = await apiFetch<FileBackup[]>(`/api/v1/files/backups?path=${encodeURIComponent(activeFile.path)}`);
-                    setFileBackups(list);
-                    setShowBackups((v) => !v);
-                  }}
-                  className="px-2.5 py-1 rounded-lg border border-slate-200 hover:bg-slate-50"
-                >
-                  历史回滚
-                </button>
-                <button
-                  disabled={!isFileUnlocked || activeFile.root_read_only}
-                  onClick={previewDiff}
-                  className="px-3 py-1 rounded-lg bg-[#1A85FF] text-white font-medium disabled:opacity-40"
-                >
-                  Diff 并保存
-                </button>
-              </div>
-            )}
-          </div>
-          {showBackups && (
-            <div className="px-4 py-2 bg-slate-50 border-b border-slate-200 text-xs space-y-1">
-              {fileBackups.length === 0 ? <span className="text-slate-400">暂无备份记录</span> : fileBackups.map((bk) => (
-                <div key={bk.id} className="flex items-center justify-between gap-2">
-                  <span className="mono text-slate-600">{bk.created_at.slice(0, 19)} · {bk.reason} · {bk.sha256_before.slice(0, 8)}</span>
-                  <button
-                    onClick={async () => {
-                      if (!editLockToken || !activeFile) return notify('请先解锁编辑再回滚');
-                          askConfirm({title:'回滚本机文件',message:activeFile.path+'\n当前内容将替换为 '+new Date(bk.created_at).toLocaleString()+' 的备份，未保存的编辑会丢失。',danger:true,confirmText:'确认回滚',onConfirm:async()=>{
-                            try {
-                              await apiFetch('/api/v1/files/rollback',{method:'POST',editLockToken,body:JSON.stringify({backup_id:bk.id, expected_sha256:activeFile.sha256})});
-                              await openFile(activeFile.path);
-                              notify('已回滚至选定版本');
-                            } catch(e:any){notify(e.message);}
-                          }});
-                    }}
-                    className="text-red-600 underline"
-                  >
-                    回滚
-                  </button>
-                </div>
-              ))}
-            </div>
-          )}
-          <textarea
-            value={editorText}
-            onChange={(e) => setEditorText(e.target.value)}
-            readOnly={!isFileUnlocked || !activeFile || activeFile.root_read_only}
-            placeholder="文件默认只读锁定，防止误触。点击文件工具栏的「解锁编辑」后方可修改当前文件，保存或切换文件自动回锁。"
-            className="mono text-xs leading-6 p-4 flex-1 w-full bg-white outline-none resize-none min-h-[380px] text-slate-800"
-          />
-        </div>
-      </div>
-    </div>
-  );
 
   const isTauriApp = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 
@@ -1623,28 +1325,102 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
               )}
             </div>
           </div>
-        ) : (activeTabObj?.kind === 'host' || (activeTopTab === 'pubkeys' && selectedHostId) || (activeTopTab === 'sftp' && selectedHostId && servers.length > 0)) && activeHost ? (
+        ) : activeTopTab === 'pubkeys' && activeHost ? (() => {
+          const auditScope = JSON.stringify([user.id, activeHost.id, activeHost.username, activeHost.host, activeHost.port]);
+          const scanLiveRemoteKeys = async () => {
+            if (!stillCurrent()) return;
+            setRemoteKeysLoading(true);
+            try {
+              const data = await apiFetch(`/api/v1/servers/${activeHost.id}/keys?live=1`);
+              if (!stillCurrent()) return;
+              data.scannedAt = Date.now();
+              remoteKeysCacheRef.current[activeHost.id] = data;
+              setRemoteKeysData(data);
+              notify(data.note || '已完成服务器公钥扫描');
+            } catch (err: any) {
+              if (!stillCurrent()) return;
+              notify(err.message || '扫描失败');
+            } finally {
+              if (stillCurrent()) setRemoteKeysLoading(false);
+            }
+          };
+          const handleRevokeRemoteKey = (entry: any) => {
+            const label = entry.comment || entry.name || entry.fingerprint;
+            askConfirm({
+              title: '撤销服务器公钥',
+              message: `从 ${endpoint(activeHost)} 移除「${label}」？\n${entry.fingerprint}\n归属备注：${auditNote(auditScope, entry.fingerprint) || '尚未确认'}\n\n请先验证备用登录方式，核对部署和备份任务。缺少登录记录不能证明密钥已停用。撤销不会断开已有会话。原文件备份至 .keydeck.bak。`,
+              confirmText: '确认撤销',
+              danger: true,
+              onConfirm: async () => {
+                try {
+                  const res = await apiFetch<{ message: string }>(`/api/v1/servers/${activeHost.id}/revoke-key`, {
+                    method: 'POST',
+                    body: JSON.stringify({ raw_line: entry.raw_line, fingerprint: entry.fingerprint }),
+                  });
+                  notify(res.message || '已撤销公钥');
+                  void scanLiveRemoteKeys();
+                } catch (err: any) {
+                  notify(err.message || '撤销失败');
+                }
+              },
+            });
+          };
+          const scanRemoteAccounts = async () => {
+            setRemoteAccountsLoading(true);
+            try {
+              const data = await apiFetch<{ accounts: typeof remoteAccounts }>(`/api/v1/servers/${activeHost.id}/accounts`);
+              const accs = data.accounts || [];
+              remoteAccountsCacheRef.current[activeHost.id] = { accounts: accs, scanned: true };
+              if (!stillCurrent()) return;
+              setRemoteAccounts(accs);
+              setRemoteAccountsScanned(true);
+              notify(`已识别 ${accs.length} 个可登录账号`);
+            } catch (err: any) {
+              if (!stillCurrent()) return;
+              notify(err.message || '扫描账号失败');
+            } finally {
+              if (stillCurrent()) setRemoteAccountsLoading(false);
+            }
+          };
+          return (
+            <PubkeysView
+              activeHost={activeHost}
+              servers={servers}
+              hostColor={hostColor}
+              onSelectHost={(id) => {
+                setSelectedHostId(id);
+                setHostSubTab('keys');
+              }}
+              auditScope={auditScope}
+              remoteKeysData={remoteKeysData}
+              remoteKeysLoading={remoteKeysLoading}
+              onScanRemoteKeys={scanLiveRemoteKeys}
+              availableKeys={availableKeys}
+              localKeys={localKeys}
+              localKeysDir={localKeysDir}
+              joinLocalKeyPath={joinLocalKeyPath}
+              remoteAccounts={remoteAccounts}
+              remoteAccountsLoading={remoteAccountsLoading}
+              remoteAccountsScanned={remoteAccountsScanned}
+              onScanRemoteAccounts={scanRemoteAccounts}
+              onOpenAccountKeyModal={(acc) => {
+                setAccountKeyTarget(acc.username);
+                setAccountKeyHours('24');
+                setAccountKeyNote('');
+                setAccountKeyDeployNow(false);
+                setAccountKeyResult(null);
+              }}
+              onRevokeRemoteKey={handleRevokeRemoteKey}
+              onNotify={notify}
+              onCopyText={copyText}
+              onAskConfirm={askConfirm}
+              deployTrigger={deployTrigger}
+              onConsumeDeployTrigger={() => setDeployTrigger(null)}
+            />
+          );
+        })() : (activeTabObj?.kind === 'host' || (activeTopTab === 'sftp' && selectedHostId && servers.length > 0)) && activeHost ? (
           <div className="flex-1 flex flex-col min-w-0 bg-[#F1F5F9] overflow-y-auto">
-            {activeTopTab === 'pubkeys' ? (
-              <div className="bg-white border-b border-slate-200 px-6 py-3 flex flex-wrap items-center justify-between gap-3">
-                <div className="flex items-center gap-2 min-w-0">
-                  <KeyRound className="w-4 h-4 text-[#1A85FF] shrink-0" />
-                  <span className="text-sm font-semibold">公钥管理</span>
-                </div>
-                <div className="flex flex-wrap items-center gap-2 text-xs">
-                  <span className="text-slate-500">目标服务器：</span>
-                  <ServerPicker
-                    servers={servers}
-                    value={activeHost.id}
-                    hostColor={hostColor}
-                    onChange={(id) => {
-                      setSelectedHostId(id);
-                      setHostSubTab('keys');
-                    }}
-                  />
-                </div>
-              </div>
-            ) : activeTopTab === 'sftp' ? (
+            {activeTopTab === 'sftp' ? (
               <div className="bg-white border-b border-slate-200 px-6 py-3 flex flex-wrap items-center justify-between gap-3">
                 <div className="flex items-center gap-2 min-w-0">
                   <FolderOpen className="w-4 h-4 text-[#1A85FF] shrink-0" />
@@ -2265,589 +2041,6 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
                 );
               })()}
 
-              {(activeTopTab === 'pubkeys' || hostSubTab === 'keys') && (() => {
-                const managedSshKeys = availableKeys;
-                const localPubKeys = localKeys.filter((lk) => lk.has_public && Boolean(lk.public_content));
-                const selectedManaged = managedSshKeys.find((k) => k.id === deployManagedKeyId);
-                const selectedLocal = localPubKeys.find((k) => k.name === deployLocalKeyName);
-                const previewPub =
-                  deploySource === 'managed'
-                    ? (selectedManaged?.public_content || '')
-                    : deploySource === 'local'
-                      ? (selectedLocal?.public_content || '')
-                      : deployManualPub.trim();
-
-                const showPub = Boolean(previewPub.trim()) && !/PRIVATE KEY/i.test(previewPub);
-                const fingerprint = deploySource === 'managed' ? selectedManaged?.fingerprint
-                  : deploySource === 'local' ? selectedLocal?.fingerprint : undefined;
-
-                const scanLiveRemoteKeys = async () => {
-                if(!stillCurrent())return;
-                  setRemoteKeysLoading(true);
-                  try {
-                    const data = await apiFetch(`/api/v1/servers/${activeHost.id}/keys?live=1`);
-                    if (!stillCurrent()) return;
-                    data.scannedAt = Date.now();
-                    remoteKeysCacheRef.current[activeHost.id] = data;
-                    setRemoteKeysData(data);
-                    notify(data.note || '已完成服务器公钥扫描');
-                  } catch (err: any) {
-                    notify(err.message || '扫描失败');
-                  } finally {
-                    setRemoteKeysLoading(false);
-                  }
-                };
-
-                const handleDeployPubKey = async () => {
-                  if (!showPub || !stillCurrent()) return;
-                  setDeployResult(null);
-                  const body: Record<string, string> = {
-                    expected_target: activeHost.username+'@'+activeHost.host+':'+activeHost.port,
-                    expected_jump: activeHost.proxy_jump || '',
-                    expected_public_key: previewPub.trim(),
-                  };
-                  if (deploySource === 'managed') {
-                    if (!deployManagedKeyId) {
-                      setDeployResult({ ok: false, message: '请先选择一条托管 SSH 密钥' });
-                      return;
-                    }
-                    body.key_id = deployManagedKeyId;
-                  } else if (deploySource === 'local') {
-                    if (!deployLocalKeyName) {
-                      setDeployResult({ ok: false, message: '请先选择一个本机公钥 (.pub)' });
-                      return;
-                    }
-                    body.local_key_name = deployLocalKeyName;
-                  } else {
-                    if (!deployManualPub.trim()) {
-                      setDeployResult({ ok: false, message: '请粘贴有效的公钥内容' });
-                      return;
-                    }
-                    body.public_key = deployManualPub.trim();
-                  }
-
-                  setDeployBusy(true);
-                  try {
-                    const res = await apiFetch<{
-                      ok: boolean;
-                      message?: string;
-                      error?: string;
-                      fallback_command?: string;
-                    }>(`/api/v1/servers/${activeHost.id}/deploy-key`, {
-                      method: 'POST',
-                      body: JSON.stringify(body),
-                    });
-                    if (!stillCurrent()) return;
-                    if (res.ok) {
-                      setDeployResult({ ok: true, message: res.message || '已写入服务器 authorized_keys' });
-                      notify(res.message || '公钥推送成功');
-                      scanLiveRemoteKeys();
-                    } else {
-                      setDeployResult({
-                        ok: false,
-                        message: res.error || '推送失败',
-                        fallbackCommand: res.fallback_command,
-                      });
-                    }
-                  } catch (err: any) {
-                    setDeployResult({ ok: false, message: err.message || '推送失败' });
-                  } finally {
-                    setDeployBusy(false);
-                  }
-                };
-
-                const auditScope = JSON.stringify([user.id,activeHost.id,activeHost.username,activeHost.host,activeHost.port]);
-                const handleRevokeRemoteKey = (entry: any) => {
-                  const label = entry.comment || entry.name || entry.fingerprint;
-                  askConfirm({
-                    title: `撤销服务器公钥`,
-                    message: `从 ${endpoint(activeHost)} 移除「${label}」？\n${entry.fingerprint}\n归属备注：${auditNote(auditScope,entry.fingerprint)||'尚未确认'}\n\n请先验证备用登录方式，核对部署和备份任务。缺少登录记录不能证明密钥已停用。撤销不会断开已有会话。原文件备份至 .keydeck.bak。`,
-                    confirmText: '确认撤销',
-                    danger: true,
-                    onConfirm: async () => {
-                      try {
-                        const res = await apiFetch<{ message: string }>(`/api/v1/servers/${activeHost.id}/revoke-key`, {
-                          method: 'POST',
-                          body: JSON.stringify({ raw_line: entry.raw_line, fingerprint: entry.fingerprint }),
-                        });
-                        notify(res.message || '已撤销公钥');
-                        scanLiveRemoteKeys();
-                      } catch (err: any) {
-                        notify(err.message || '撤销失败');
-                      }
-                    },
-                  });
-                };
-
-                const scanRemoteAccounts = async () => {
-                  setRemoteAccountsLoading(true);
-                  try {
-                    const data = await apiFetch<{ accounts: typeof remoteAccounts }>(`/api/v1/servers/${activeHost.id}/accounts`);
-                    const accs = data.accounts || [];
-                    remoteAccountsCacheRef.current[activeHost.id] = { accounts: accs, scanned: true };
-                    if (!stillCurrent()) return;
-                    setRemoteAccounts(accs);
-                    setRemoteAccountsScanned(true);
-                    notify(`已识别 ${accs.length} 个可登录账号`);
-                  } catch (err: any) {
-                    notify(err.message || '扫描账号失败');
-                  } finally {
-                    setRemoteAccountsLoading(false);
-                  }
-                };
-
-                return (
-                  <div className="space-y-4 text-xs">
-                      <KeyAudit key={auditScope} scope={auditScope} server={activeHost}
-                        entries={remoteKeysData?.authorized_keys || []} ask={askConfirm}/>
-                    {/* 线上账号扫描 & 按账号生成密钥 */}
-                    <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div>
-                          <div className="text-sm font-semibold">服务器账号</div>
-                          <div className="text-slate-500 mt-0.5 mono text-[11px]">/etc/passwd</div>
-                        </div>
-                        <button
-                          type="button"
-                          disabled={remoteAccountsLoading}
-                          onClick={scanRemoteAccounts}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-medium shrink-0 disabled:opacity-50"
-                        >
-                          <RefreshCw className={`w-3.5 h-3.5 ${remoteAccountsLoading ? 'animate-spin' : ''}`} />
-                          {remoteAccountsLoading ? '扫描中...' : '扫描线上账号'}
-                        </button>
-                      </div>
-
-                      {remoteAccounts.length === 0 ? (
-                        <div className="py-5 text-center text-slate-400 border border-dashed border-slate-200 rounded-lg">
-                          {remoteAccountsScanned
-                            ? '未识别到可登录账号。'
-                            : '点击右上角「扫描线上账号」查看服务器账号列表（如 root、deploy、ai_reader 等）。'}
-                        </div>
-                      ) : (
-                        <div className="divide-y divide-slate-100">
-                          {remoteAccounts.map((acc) => (
-                            <div key={acc.username} className="py-2.5 flex items-center justify-between gap-3">
-                              <div className="min-w-0">
-                                <div className="flex items-center gap-2">
-                                  <span className="mono font-semibold text-slate-900">{acc.username}</span>
-                                  <span className={`px-1.5 py-0.5 rounded text-[10px] font-medium ${acc.is_root ? 'bg-red-50 text-red-700 border border-red-200' : 'bg-slate-100 text-slate-600'}`}>
-                                    {acc.is_root ? 'root 管理员' : '普通账号'}
-                                  </span>
-                                </div>
-                                <div className="mono text-[11px] text-slate-400 truncate">
-                                  home: {acc.home} · shell: {acc.shell}
-                                </div>
-                              </div>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setAccountKeyTarget(acc.username);
-                                  setAccountKeyHours(acc.is_root ? '24' : '24');
-                                  setAccountKeyNote('');
-                                  setAccountKeyDeployNow(false);
-                                  setAccountKeyResult(null);
-                                }}
-                                className="px-3 py-1.5 rounded-lg bg-[#1A85FF] text-white font-medium hover:bg-[#1474E6] shrink-0"
-                              >
-                                生成专属密钥
-                              </button>
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-
-                    {/* 线上 / 线下 公私钥总览（只读对照，绝不回传远程私钥明文） */}
-                    <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-                      <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
-                        <div className="flex items-center justify-between gap-2">
-                          <div className="text-sm font-semibold">本机密钥</div>
-                          <span className="mono text-[11px] text-slate-400 truncate max-w-[180px]" title={localKeysDir}>{localKeysDir}</span>
-                        </div>
-                        {localKeys.length === 0 ? (
-                          <div className="py-5 text-center text-slate-400 border border-dashed border-slate-200 rounded-lg">
-                            未扫描到本机密钥
-                          </div>
-                        ) : (
-                          <div className="divide-y divide-slate-100 max-h-64 overflow-y-auto">
-                            {localKeys.map((lk) => {
-                              const authorizedHere = Boolean(
-                                lk.fingerprint &&
-                                  (remoteKeysData?.authorized_keys || []).some(
-                                    (ak: any) => ak.fingerprint && ak.fingerprint === lk.fingerprint
-                                  )
-                              );
-                              const fullPath = joinLocalKeyPath(localKeysDir, lk.name).toLowerCase();
-                              const usedBy = servers.filter(
-                                (s) => s.identity_file_path && s.identity_file_path.toLowerCase() === fullPath
-                              );
-                              return (
-                              <div key={lk.name} className="py-2 flex items-center justify-between gap-2">
-                                <div className="min-w-0">
-                                  <div className="flex flex-wrap items-center gap-1.5">
-                                    <span className="mono font-medium text-slate-900 truncate">{lk.name}</span>
-                                    <span className={`px-1.5 py-0.5 rounded text-[10px] ${lk.has_private ? 'bg-slate-100 text-slate-700' : 'bg-amber-50 text-amber-700'}`}>
-                                      {lk.has_private ? '私钥' : '无私钥'}
-                                    </span>
-                                    <span className={`px-1.5 py-0.5 rounded text-[10px] ${lk.has_public ? 'bg-emerald-50 text-emerald-700' : 'bg-slate-100 text-slate-400'}`}>
-                                      {lk.has_public ? '公钥' : '无公钥'}
-                                    </span>
-                                    {remoteKeysData?.live && authorizedHere && (
-                                      <span className="px-1.5 py-0.5 rounded bg-blue-50 border border-blue-200 text-[#0B5ED7] text-[10px] font-medium">
-                                        已下发到 {activeHost.name}
-                                      </span>
-                                    )}
-                                  </div>
-                                  <div className="mono text-[11px] text-slate-400 truncate">{lk.fingerprint || lk.comment || '无公钥元数据'}</div>
-                                  {usedBy.length > 0 && (
-                                    <div className="text-[10px] text-slate-500 mt-0.5 truncate">
-                                      配置引用：{usedBy.map((s) => s.name).join('、')}
-                                    </div>
-                                  )}
-                                </div>
-                                {lk.public_content && (
-                                  <button
-                                    type="button"
-                                    onClick={() => copyText(lk.public_content!, `已复制 ${lk.name}.pub`)}
-                                    className="text-[#1A85FF] font-medium shrink-0"
-                                  >
-                                    复制公钥
-                                  </button>
-                                )}
-                              </div>
-                            );})}
-                          </div>
-                        )}
-                      </div>
-
-                      <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
-                        <div className="flex items-center justify-between gap-2">
-                          <div className="text-sm font-semibold">服务器 ~/.ssh</div>
-                          <span className="text-[11px] text-slate-400">仅元数据</span>
-                        </div>
-                        {(remoteKeysData?.remote_dir_keys || []).length === 0 ? (
-                          <div className="py-5 text-center text-slate-400 border border-dashed border-slate-200 rounded-lg">
-                            {remoteKeysData?.live ? '线上 ~/.ssh 目录下暂无独立密钥文件。' : '点击下方「实时扫描服务器」后自动列出。'}
-                          </div>
-                        ) : (
-                          <div className="divide-y divide-slate-100 max-h-64 overflow-y-auto">
-                            {(remoteKeysData?.remote_dir_keys || []).map((rk: any) => (
-                              <div key={rk.name} className="py-2 flex items-center justify-between gap-2">
-                                <span className="mono font-medium text-slate-900 truncate">{rk.name}</span>
-                                <div className="flex items-center gap-1.5 shrink-0">
-                                  <span className={`px-1.5 py-0.5 rounded text-[10px] ${rk.has_private ? 'bg-slate-100 text-slate-700' : 'bg-slate-50 text-slate-400'}`}>
-                                    {rk.has_private ? '私钥' : '无私钥'}
-                                  </span>
-                                  <span className={`px-1.5 py-0.5 rounded text-[10px] ${rk.has_public ? 'bg-emerald-50 text-emerald-700' : 'bg-slate-50 text-slate-400'}`}>
-                                    {rk.has_public ? '公钥' : '无公钥'}
-                                  </span>
-                                </div>
-                              </div>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    </div>
-
-                    {/* 推送公钥面板 */}
-                    <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div>
-                          <div className="text-sm font-semibold">推送公钥</div>
-                          <div className="text-slate-500 mt-0.5 mono text-[11px]">~/.ssh/authorized_keys</div>
-                        </div>
-                      </div>
-
-                      <div className="grid grid-cols-3 gap-2">
-                        {([
-                          ['managed', '托管 SSH 密钥（含临时）'],
-                          ['local', '本机公钥（.pub 只读）'],
-                          ['manual', '手动粘贴公钥'],
-                        ] as const).map(([src, label]) => (
-                          <button
-                            key={src}
-                            type="button"
-                            onClick={() => { setDeploySource(src); setDeployResult(null); }}
-                            className={`px-3 py-2 rounded-lg border font-medium transition ${
-                              deploySource === src
-                                ? 'border-[#1A85FF] bg-[#E8F2FF] text-[#0B5ED7]'
-                                : 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100'
-                            }`}
-                          >
-                            {label}
-                          </button>
-                        ))}
-                      </div>
-
-                      {deploySource === 'managed' && (
-                        managedSshKeys.length > 0 ? (
-                          <select
-                            value={deployManagedKeyId}
-                            onChange={(e) => setDeployManagedKeyId(e.target.value)}
-                            className="w-full px-3 py-2 rounded-lg border border-slate-200 bg-white"
-                          >
-                            <option value="">请选择要推送的托管 SSH 密钥...</option>
-                            {managedSshKeys.map((k) => (
-                              <option key={k.id} value={k.id}>
-                                {k.name} · {k.is_temporary ? `临时${k.expires_at ? `（到期 ${k.expires_at.slice(0, 16).replace('T', ' ')}）` : ''}` : '永久'}
-                              </option>
-                            ))}
-                          </select>
-                        ) : (
-                          <div className="px-3 py-2.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-800">
-                            当前没有带公钥的托管 SSH 密钥。可前往“密钥与身份”左侧选择 <span className="font-semibold">SSH Ed25519</span> 生成（例如 24h 临时密钥），或切换为「本机公钥 / 手动粘贴公钥」。
-                          </div>
-                        )
-                      )}
-
-                      {deploySource === 'local' && (
-                        localPubKeys.length > 0 ? (
-                          <select
-                            value={deployLocalKeyName}
-                            onChange={(e) => setDeployLocalKeyName(e.target.value)}
-                            className="w-full mono px-3 py-2 rounded-lg border border-slate-200 bg-white"
-                          >
-                            <option value="">请选择本机 .pub 公钥（只读）...</option>
-                            {localPubKeys.map((lk) => (
-                              <option key={lk.name} value={lk.name}>
-                                {lk.name}.pub{lk.comment ? ` (${lk.comment})` : ''}
-                              </option>
-                            ))}
-                          </select>
-                        ) : (
-                          <div className="px-3 py-2.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-800">
-                            本机密钥目录暂未扫描到 <span className="mono">.pub</span> 公钥文件。
-                          </div>
-                        )
-                      )}
-
-                      {deploySource === 'manual' && (
-                        <div className="space-y-1">
-                          <textarea
-                            rows={3}
-                            value={deployManualPub}
-                            onChange={(e) => {
-                              const value = e.target.value;
-                              if (/PRIVATE KEY/i.test(value)) {
-                                setDeployManualPub('');
-                                setDeployResult({ok:false, message:'已拦截私钥，请粘贴 .pub 文件中的公钥。'});
-                                return;
-                              }
-                              setDeployResult(null);
-                              setDeployManualPub(value);
-                            }}
-                            placeholder="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA... ai-temp-24h"
-                            className="w-full mono px-3 py-2 rounded-lg border border-slate-200 bg-white"
-                          />
-                          <div className="text-slate-400">安全校验：只接受 <span className="mono">ssh-ed25519 / ssh-rsa / ecdsa-*</span> 公钥，若误贴私钥会被自动拦截。</div>
-                        </div>
-                      )}
-
-                      {showPub && (
-                        <div className="bg-slate-50 border border-slate-200 rounded-lg p-2.5 mono text-[11px] text-slate-600 break-all max-h-20 overflow-y-auto">
-                          {previewPub}
-                        </div>
-                      )}
-
-                      <div className="flex flex-wrap items-center gap-2">
-                        <button
-                          type="button"
-                          disabled={deployBusy || !showPub}
-                          onClick={()=>askConfirm({title:'授权登录 '+activeHost.name, message:endpoint(activeHost)+(activeHost.proxy_jump ? '\n跳板机 '+activeHost.proxy_jump : '')+'\n'+(fingerprint || previewPub.trim())+'\n\n将公钥写入该账号的 authorized_keys。持有对应私钥的人将获得登录授权。',confirmText:'确认授权',danger:true,onConfirm:handleDeployPubKey})}
-                          className="px-4 py-2 rounded-lg bg-[#1A85FF] text-white font-medium hover:bg-[#1474E6] disabled:opacity-50"
-                        >
-                          {deployBusy ? '正在通过 SSH 推送...' : '部署公钥…'}
-                        </button>
-                        {showPub && (
-                          <button
-                            type="button"
-                            onClick={() => copyText(previewPub, '已复制公钥')}
-                            className="px-3 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-medium"
-                          >
-                            仅复制公钥
-                          </button>
-                        )}
-                      </div>
-
-                      {deployResult && (
-                        <div className={`rounded-lg p-3 border space-y-2 ${deployResult.ok ? 'bg-emerald-50 border-emerald-200 text-emerald-800' : 'bg-amber-50 border-amber-200 text-amber-900'}`}>
-                          <div>{deployResult.message}</div>
-                          {deployResult.fallbackCommand && (
-                            <div className="space-y-1.5">
-                              <pre className="mono text-[11px] bg-white/80 border border-amber-200 rounded p-2 overflow-x-auto m-0">{deployResult.fallbackCommand}</pre>
-                              <button
-                                type="button"
-                                onClick={() => copyText(deployResult.fallbackCommand!, '已复制手动执行命令')}
-                                className="px-2.5 py-1 rounded bg-amber-600 text-white font-medium"
-                              >
-                                复制手动执行命令
-                              </button>
-                            </div>
-                          )}
-                        </div>
-                      )}
-                    </div>
-
-                    {/* 远程 authorized_keys 列表 */}
-                    <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div>
-                          <div className="text-sm font-semibold">服务器 authorized_keys 列表</div>
-                          <p className="text-slate-500 mt-0.5">{remoteKeysData?.scannedAt && <span className="mr-2 text-blue-600">上次扫描 {new Date(remoteKeysData.scannedAt).toLocaleString()}</span>}{remoteKeysData?.note || '点击右侧「实时扫描服务器」读取 ~/.ssh/authorized_keys'}</p>
-                        </div>
-                        <button
-                          type="button"
-                          disabled={remoteKeysLoading}
-                          onClick={scanLiveRemoteKeys}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-medium shrink-0 disabled:opacity-50"
-                        >
-                          <RefreshCw className={`w-3.5 h-3.5 ${remoteKeysLoading ? 'animate-spin' : ''}`} />
-                          {remoteKeysLoading ? '扫描中...' : '实时扫描服务器'}
-                        </button>
-                      </div>
-
-
-                      {(() => {
-                        const expiredEntries = (remoteKeysData?.authorized_keys || []).filter((k: any) => {
-                          if (!k.raw_line) return false;
-                          const mm = (remoteKeysData?.managed_keys || []).find(
-                            (mk: any) => mk.fingerprint && mk.fingerprint === k.fingerprint
-                          );
-                          return mm?.expires_at && new Date(mm.expires_at).getTime() < Date.now();
-                        });
-                        if (expiredEntries.length === 0) return null;
-                        const kickCmd = `who && ss -tnp | grep ':${activeHost.port} '`;
-                        return (
-                          <div className="rounded-lg bg-red-50 border border-red-200 p-3 space-y-2 text-red-800">
-                            <div className="flex flex-wrap items-center justify-between gap-2">
-                              <div>
-                                <div className="font-semibold">检测到 {expiredEntries.length} 条已过期临时公钥仍在服务器上</div>
-                                <div className="text-[11px] text-red-700 mt-0.5">
-                                  提醒：撤销 <span className="mono">authorized_keys</span> 只会阻止<strong>新连接</strong>，请单独检查并按需断开已有会话。
-                                </div>
-                              </div>
-                              <div className="flex items-center gap-2 shrink-0">
-                                <button
-                                  type="button"
-                                  onClick={() => copyText(kickCmd, '已复制查看在线会话命令')}
-                                  className="px-2.5 py-1.5 rounded-lg border border-red-300 bg-white text-red-700 font-medium hover:bg-red-100"
-                                >
-                                  复制会话检查命令
-                                </button>
-                                <button
-                                  type="button"
-                                  disabled={bulkRevoking}
-                                  onClick={() => {
-                                    askConfirm({
-                                      title: `一键撤销 ${expiredEntries.length} 条过期公钥`,
-                                      message: `移除「${activeHost.name}」上全部 ${expiredEntries.length} 条过期公钥？请先确认备用登录方式，逐项核对部署和备份任务。撤销不会断开已有会话。每次操作都会覆盖上一次 .keydeck.bak 备份。`,
-                                      confirmText: '确认撤销全部',
-                                      danger: true,
-                                      onConfirm: async () => {
-                                        setBulkRevoking(true);
-                                        let done = 0, missing = 0;
-                                        try {
-                                          for (const entry of expiredEntries) {
-                              if(!stillCurrent()) throw new Error('已切换目标，停止后续操作');
-                                            const revoked = await apiFetch<{removed:boolean}>(`/api/v1/servers/${activeHost.id}/revoke-key`, {
-                                              method: 'POST',
-                                              body: JSON.stringify({ raw_line: entry.raw_line, fingerprint: entry.fingerprint }),
-                                            });
-                                            if (revoked.removed) done += 1; else missing += 1;
-                                          }
-                                          notify(`已撤销 ${done} 条，未找到 ${missing} 条。已有会话可能仍然有效`);
-                                          await scanLiveRemoteKeys();
-                                        } catch (err: any) {
-                                          notify(`已撤销 ${done} 条，中途出错：${err.message || '撤销失败'}`);
-                                          await scanLiveRemoteKeys();
-                                        } finally {
-                                          setBulkRevoking(false);
-                                        }
-                                      },
-                                    });
-                                  }}
-                                  className="px-3 py-1.5 rounded-lg bg-red-600 text-white font-medium hover:bg-red-700 disabled:opacity-50"
-                                >
-                                  {bulkRevoking ? '撤销中...' : `一键撤销全部过期公钥 (${expiredEntries.length})`}
-                                </button>
-                              </div>
-                            </div>
-                          </div>
-                        );
-                      })()}
-
-                      {(remoteKeysData?.authorized_keys || []).length === 0 ? (
-                        <div className="py-6 text-center text-slate-400 border border-dashed border-slate-200 rounded-lg">
-                          {remoteKeysData?.live
-                            ? '服务器 ~/.ssh/authorized_keys 当前为空。'
-                            : '尚未实时扫描。点击上方「实时扫描服务器」查看当前已授权的公钥。'}
-                        </div>
-                      ) : (
-                        <div className="divide-y divide-slate-100">
-                          {(remoteKeysData?.authorized_keys || []).map((k: any, idx: number) => {
-                            const matchedManaged = (remoteKeysData?.managed_keys || []).find(
-                              (mk: any) => mk.fingerprint && mk.fingerprint === k.fingerprint
-                            );
-                            const matchedLocal = localKeys.find(
-                              (lk) => lk.fingerprint && lk.fingerprint === k.fingerprint
-                            );
-                            const isExpired =
-                              matchedManaged?.expires_at &&
-                              new Date(matchedManaged.expires_at).getTime() < Date.now();
-                            const isTemp = Boolean(matchedManaged?.expires_at);
-                            return (
-                            <div key={`${k.fingerprint}-${idx}`} className="py-2.5 flex items-center justify-between gap-3">
-                              <div className="min-w-0">
-                                <div className="font-medium text-slate-800 truncate flex flex-wrap items-center gap-1.5">
-                                  <span>{k.name}</span>
-                                  {k.algorithm && <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-500 mono text-[10px]">{k.algorithm}</span>}
-                                  {isExpired && (
-                                    <span className="px-1.5 py-0.5 rounded bg-red-50 border border-red-200 text-red-700 text-[10px]">
-                                      已过期
-                                    </span>
-                                  )}
-                                  {!isExpired && isTemp && (
-                                    <span className="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-700 text-[10px]">
-                                      临时 · {matchedManaged.expires_at.slice(0, 16).replace('T', ' ')} 到期
-                                    </span>
-                                  )}
-                                </div>
-                                <div className="mono text-slate-400 truncate">{k.fingerprint}</div>
-                                <div className="text-[11px] mt-0.5 flex flex-wrap items-center gap-2">
-                                  {matchedLocal ? (
-                                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-blue-50 border border-blue-200 text-[#0B5ED7]">
-                                      配对本机私钥：<span className="mono">{joinLocalKeyPath(localKeysDir, matchedLocal.name)}</span>
-                                    </span>
-                                  ) : matchedManaged ? (
-                                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-700">
-                                      配对托管密钥：{matchedManaged.name}
-                                    </span>
-                                  ) : (
-                                    <span className="text-slate-400">外部公钥（未在本机 .ssh 或 Keychain 中找到配对私钥）</span>
-                                  )}
-                                </div>
-                              </div>
-                              {k.raw_line ? (
-                                <button
-                                  type="button"
-                                  onClick={() => handleRevokeRemoteKey(k)}
-                                  className="px-2.5 py-1 rounded-lg border border-red-200 text-red-600 hover:bg-red-50 font-medium shrink-0"
-                                >
-                                  撤销
-                                </button>
-                              ) : (
-                                <span className={k.status === 'active' ? 'text-emerald-600 shrink-0' : 'text-amber-600 shrink-0'}>{({active:'有效',expired:'本机已过期',revoked:'本机已撤销'} as Record<string,string>)[k.status] || k.status}</span>
-                              )}
-                            </div>
-                          );})}
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                );
-              })()}
-
               {activeTopTab !== 'pubkeys' && activeTopTab !== 'sftp' && hostSubTab === 'policy' && (
                 <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
                   <div className="lg:col-span-7 bg-white border border-slate-200 rounded-xl p-5 space-y-4">
@@ -2972,8 +2165,6 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
               )}
             </div>
           </div>
-        ) : activeTopTab === 'sftp' ? (
-          renderFilesView()
         ) : (
           /* 默认 Vaults 视图：左侧白色导航 + 右侧浅灰蓝主工作区 */
           <>
@@ -3035,13 +2226,11 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
                   setCopyAiModal({ key: k, serverId: matched?.id || servers[0]?.id || '', busy: false });
                 }}
                 onDeployManaged={(k) => {
-                  setDeploySource('managed');
-                  setDeployManagedKeyId(k.id);
+                  setDeployTrigger({ seq: Date.now(), source: 'managed', managedKeyId: k.id });
                   showRemote('pubkeys');
                 }}
                 onDeployLocal={(lk) => {
-                  setDeploySource('local');
-                  setDeployLocalKeyName(lk.name);
+                  setDeployTrigger({ seq: Date.now(), source: 'local', localKeyName: lk.name });
                   showRemote('pubkeys');
                 }}
                 onAskConfirm={askConfirm}
@@ -3261,8 +2450,6 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
                   </>
                 );
               })()}
-
-              {nav === 'files' && renderFilesView()}
 
               {nav === 'backup' && (
                 <div className="flex-1 overflow-y-auto p-6 grid grid-cols-1 md:grid-cols-2 gap-5 items-start content-start w-full max-w-6xl">
@@ -4036,12 +3223,15 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
               </select>
             </div>
             <div className="space-y-1">
-              <label className="text-slate-500">备注（选填）</label>
+              <label className="text-slate-600 font-medium">
+                备注 <span className="text-red-500">*</span>
+              </label>
               <input
                 value={accountKeyNote}
                 onChange={(e) => setAccountKeyNote(e.target.value)}
-                placeholder="例如：临时排查 Nginx 日志"
-                className="w-full px-3 py-2 rounded-lg border border-slate-200"
+                required
+                placeholder="例如：临时排查 Nginx 日志（必填，写入公钥注释）"
+                className="w-full px-3 py-2 rounded-lg border border-slate-200 outline-none focus:border-[#1A85FF]"
               />
             </div>
             <label className="inline-flex items-center gap-2 text-slate-700 cursor-pointer">
@@ -4084,8 +3274,12 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
               <button type="button" onClick={() => setAccountKeyTarget(null)} className="px-3 py-1.5 rounded-lg border border-slate-200">关闭</button>
               <button
                 type="button"
-                disabled={accountKeyBusy}
+                disabled={accountKeyBusy || !accountKeyNote.trim()}
                 onClick={async () => {
+                  if (!accountKeyNote.trim()) {
+                    setAccountKeyResult({ deployed: false, message: '请填写备注（用途说明）' });
+                    return;
+                  }
                   setAccountKeyBusy(true);
                   setAccountKeyResult(null);
                   try {
@@ -4283,108 +3477,6 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
           {label:'公钥管理',run:()=>showRemote('pubkeys')},
           ...sidebarItems.map(it=>({label:it.label,run:()=>{setActiveTopTab('vaults');setNav(it.key);}}))
         ]}/>}
-      {openKeyMenu && (() => {
-        const k = openKeyMenu.key;
-        const inactive = k.status !== 'active' || Boolean(k.expires_at && Date.parse(k.expires_at) <= Date.now());
-        return (
-          <div
-            onClick={(e) => e.stopPropagation()}
-            style={{ left: openKeyMenu.x, top: openKeyMenu.y }}
-            className="fixed z-50 w-[148px] bg-white border border-slate-200/90 rounded-lg shadow-lg p-1 text-xs text-slate-700"
-          >
-            {k.public_content && (
-              <button
-                type="button"
-                onClick={() => {
-                  setOpenKeyMenu(null);
-                  void copyText(k.public_content!, '公钥已复制');
-                }}
-                className="w-full px-2.5 py-1.5 rounded-md text-left hover:bg-slate-100 flex items-center gap-2"
-              >
-                <KeyRound className="w-3.5 h-3.5 text-slate-400" /> 复制公钥
-              </button>
-            )}
-            {k.public_content && (
-              <button
-                type="button"
-                disabled={inactive}
-                onClick={() => {
-                  setOpenKeyMenu(null);
-                  const matched = servers.find((s) => s.key_id === k.id);
-                  setCopyAiModal({ key: k, serverId: matched?.id || servers[0]?.id || '', busy: false });
-                }}
-                className="w-full px-2.5 py-1.5 rounded-md text-left hover:bg-slate-100 flex items-center gap-2 disabled:opacity-40"
-              >
-                <Copy className="w-3.5 h-3.5 text-slate-400" /> 复制给 AI
-              </button>
-            )}
-            <button
-              type="button"
-              disabled={inactive}
-              onClick={() => {
-                setOpenKeyMenu(null);
-                revealKey(k.id, k.name);
-              }}
-              className="w-full px-2.5 py-1.5 rounded-md text-left hover:bg-slate-100 flex items-center gap-2 disabled:opacity-40"
-            >
-              <Eye className="w-3.5 h-3.5 text-slate-400" /> {k.public_content ? '查看私钥' : '查看明文'}
-            </button>
-            {k.public_content && (
-              <button
-                type="button"
-                onClick={async () => {
-                  setOpenKeyMenu(null);
-                  try {
-                    const r = await apiFetch<{ message?: string }>(`/api/v1/keys/${k.id}/cleanup-temp`, { method: 'POST' });
-                    notify(r.message || '已完成清理');
-                    loadAll();
-                  } catch (err: any) {
-                    notify(err.message || '清理失败');
-                  }
-                }}
-                className="w-full px-2.5 py-1.5 rounded-md text-left hover:bg-slate-100 flex items-center gap-2"
-              >
-                <RefreshCw className="w-3.5 h-3.5 text-slate-400" /> 清理临时文件
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={() => {
-                setOpenKeyMenu(null);
-                setEditKeyModal({ id: k.id, name: k.name, note: k.note || '', busy: false });
-              }}
-              className="w-full px-2.5 py-1.5 rounded-md text-left hover:bg-slate-100 flex items-center gap-2"
-            >
-              <Pencil className="w-3.5 h-3.5 text-slate-400" /> 编辑名称
-            </button>
-            <div className="my-1 border-t border-slate-100" />
-            <button
-              type="button"
-              onClick={() => {
-                setOpenKeyMenu(null);
-                askConfirm({
-                  title: `删除托管密钥「${k.name}」`,
-                  message: '将删除本机托管记录，并自动擦除本机临时目录下对应的 AI 临时私钥文件（不会碰 ~/.ssh 本机密钥；远程公钥仍需在「公钥管理」撤销）。',
-                  confirmText: '确认删除',
-                  danger: true,
-                  onConfirm: async () => {
-                    try {
-                      const r = await apiFetch<{ message?: string }>(`/api/v1/keys/${k.id}`, { method: 'DELETE' });
-                      notify(r.message || `已删除「${k.name}」`);
-                      loadAll();
-                    } catch (err: any) {
-                      notify(err.message || '删除失败');
-                    }
-                  },
-                });
-              }}
-              className="w-full px-2.5 py-1.5 rounded-md text-left hover:bg-red-50 text-red-600 flex items-center gap-2"
-            >
-              <Trash2 className="w-3.5 h-3.5" /> 删除
-            </button>
-          </div>
-        );
-      })()}
 
       {snippetMenu && (
         <div
@@ -4531,204 +3623,6 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
               </button>
             </div>
           </div>
-        </div>
-      )}
-
-      {diffText !== null && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40">
-          <div className="w-full max-w-2xl bg-white rounded-xl overflow-hidden shadow-xl">
-            <div className="px-4 py-3 border-b border-slate-200 flex justify-between text-sm font-semibold">
-              <span>保存前 Diff 对比</span>
-              <button onClick={() => setDiffText(null)} className="text-xs text-slate-400">取消</button>
-            </div>
-            <pre className="mono text-xs p-4 max-h-80 overflow-auto bg-slate-50 m-0">{diffText}</pre>
-            <div className="px-4 py-3 border-t border-slate-200 flex justify-end gap-2 text-xs">
-              <button onClick={() => setDiffText(null)} className="px-3 py-1.5 rounded-lg border border-slate-200">取消</button>
-              <button onClick={confirmSaveFile} className="px-3.5 py-1.5 rounded-lg bg-[#1A85FF] text-white font-medium">确认备份并保存</button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {editKeyModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40">
-          <form
-            onSubmit={async (e) => {
-              e.preventDefault();
-              if (editKeyModal.busy) return;
-              setEditKeyModal((prev) => (prev ? { ...prev, busy: true } : null));
-              try {
-                const r = await apiFetch<{ name: string }>(`/api/v1/keys/${editKeyModal.id}`, {
-                  method: 'PATCH',
-                  body: JSON.stringify({
-                    name: editKeyModal.name.trim(),
-                    note: editKeyModal.note.trim(),
-                  }),
-                });
-                setEditKeyModal(null);
-                notify(`已更新密钥「${r.name}」`);
-                loadAll();
-              } catch (err: any) {
-                notify(err.message || '保存失败');
-                setEditKeyModal((prev) => (prev ? { ...prev, busy: false } : null));
-              }
-            }}
-            className="w-full max-w-sm bg-white rounded-xl p-5 space-y-3 shadow-xl text-xs"
-          >
-            <div className="flex justify-between items-center">
-              <span className="text-sm font-semibold text-slate-900">编辑托管密钥</span>
-              <button type="button" disabled={editKeyModal.busy} onClick={() => setEditKeyModal(null)}>
-                <X className="w-4 h-4 text-slate-400" />
-              </button>
-            </div>
-            <div className="space-y-1">
-              <label className="text-slate-600 font-medium">名称</label>
-              <input
-                value={editKeyModal.name}
-                onChange={(e) => setEditKeyModal((prev) => (prev ? { ...prev, name: e.target.value } : null))}
-                required
-                autoFocus
-                maxLength={64}
-                className="w-full px-3 py-2 rounded-lg border border-slate-200 outline-none focus:border-[#1A85FF]"
-              />
-            </div>
-            <div className="space-y-1">
-              <label className="text-slate-600 font-medium">备注（选填）</label>
-              <input
-                value={editKeyModal.note}
-                onChange={(e) => setEditKeyModal((prev) => (prev ? { ...prev, note: e.target.value } : null))}
-                placeholder="例如：公司生产 VPS 登录密钥"
-                className="w-full px-3 py-2 rounded-lg border border-slate-200 outline-none focus:border-[#1A85FF]"
-              />
-            </div>
-            <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
-              <button
-                type="button"
-                disabled={editKeyModal.busy}
-                onClick={() => setEditKeyModal(null)}
-                className="px-3 py-1.5 rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-50"
-              >
-                取消
-              </button>
-              <button
-                type="submit"
-                disabled={editKeyModal.busy}
-                className="px-4 py-1.5 rounded-lg bg-[#1A85FF] hover:bg-[#1474E6] text-white font-medium disabled:opacity-50"
-              >
-                {editKeyModal.busy ? '保存中…' : '保存'}
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
-
-      {showImportKeyModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40">
-          <form
-            onSubmit={async (e) => {
-              e.preventDefault();
-              if (impKeyBusy) return;
-              setImpKeyError('');
-              setImpKeyBusy(true);
-              try {
-                const r = await apiFetch<{ name: string }>('/api/v1/keys/import', {
-                  method: 'POST',
-                  body: JSON.stringify({
-                    name: impKeyName.trim(),
-                    private_key: impKeySecret,
-                    expires_in_hours: Number(impKeyHours) || 0,
-                    note: impKeyNote.trim(),
-                  }),
-                });
-                setShowImportKeyModal(false);
-                setImpKeySecret('');
-                notify(`已加密导入托管密钥「${r.name}」，可在主机设置中直接选用`);
-                loadAll();
-              } catch (err: any) {
-                setImpKeyError(err.message || '导入失败，请确认粘贴的是未加密的 OpenSSH Ed25519 私钥');
-              } finally {
-                setImpKeyBusy(false);
-              }
-            }}
-            className="w-full max-w-lg bg-white rounded-xl p-5 space-y-3 shadow-xl text-xs"
-          >
-            <div className="flex justify-between items-center">
-              <span className="text-sm font-semibold text-slate-900">粘贴导入私钥到托管密钥库</span>
-              <button type="button" disabled={impKeyBusy} onClick={() => { setImpKeySecret(''); setShowImportKeyModal(false); }}>
-                <X className="w-4 h-4 text-slate-400" />
-              </button>
-            </div>
-            <p className="text-slate-500 leading-5">
-              支持直接粘贴未加密的 OpenSSH Ed25519 私钥原文（<span className="mono">-----BEGIN OPENSSH PRIVATE KEY-----</span>）。导入后会加密存入本机数据库，无需手动建文件，编辑主机时选择「托管密钥」即可直连。
-            </p>
-            {impKeyError && (
-              <div className="px-3 py-2 rounded-lg bg-red-50 border border-red-200 text-red-700 leading-5">
-                {impKeyError}
-              </div>
-            )}
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-              <div className="sm:col-span-2 space-y-1">
-                <label className="text-slate-600 font-medium">密钥名称</label>
-                <input
-                  value={impKeyName}
-                  onChange={(e) => setImpKeyName(e.target.value)}
-                  required
-                  maxLength={64}
-                  placeholder="例如：31.97.131.124-Termius"
-                  className="w-full px-3 py-2 rounded-lg border border-slate-200 outline-none focus:border-[#1A85FF]"
-                />
-              </div>
-              <div className="space-y-1">
-                <label className="text-slate-600 font-medium">本机有效期</label>
-                <select
-                  value={impKeyHours}
-                  onChange={(e) => setImpKeyHours(e.target.value)}
-                  className="w-full px-2.5 py-2 rounded-lg border border-slate-200 bg-white"
-                >
-                  <option value="0">长期有效</option>
-                  <option value="24">24 小时</option>
-                  <option value="168">7 天</option>
-                </select>
-              </div>
-            </div>
-            <div className="space-y-1">
-              <label className="text-slate-600 font-medium">私钥原文</label>
-              <textarea
-                rows={7}
-                value={impKeySecret}
-                onChange={(e) => setImpKeySecret(e.target.value)}
-                required
-                placeholder={"-----BEGIN OPENSSH PRIVATE KEY-----\n...\n-----END OPENSSH PRIVATE KEY-----"}
-                className="mono w-full p-2.5 rounded-lg border border-slate-200 bg-slate-50 focus:bg-white focus:border-[#1A85FF] outline-none"
-              />
-            </div>
-            <div className="space-y-1">
-              <label className="text-slate-600 font-medium">备注（选填）</label>
-              <input
-                value={impKeyNote}
-                onChange={(e) => setImpKeyNote(e.target.value)}
-                placeholder="例如：从 Termius 导出的服务器私钥"
-                className="w-full px-3 py-2 rounded-lg border border-slate-200 outline-none focus:border-[#1A85FF]"
-              />
-            </div>
-            <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
-              <button
-                type="button"
-                disabled={impKeyBusy}
-                onClick={() => { setImpKeySecret(''); setShowImportKeyModal(false); }}
-                className="px-3 py-1.5 rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-50"
-              >
-                取消
-              </button>
-              <button
-                type="submit"
-                disabled={impKeyBusy}
-                className="px-4 py-1.5 rounded-lg bg-[#1A85FF] hover:bg-[#1474E6] text-white font-medium disabled:opacity-50"
-              >
-                {impKeyBusy ? '导入中…' : '加密导入'}
-              </button>
-            </div>
-          </form>
         </div>
       )}
 

@@ -108,6 +108,11 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
   const [impError, setImpError] = useState('');
   const [impBusy, setImpBusy] = useState(false);
 
+  // Import local key into managed vault fields
+  const [importLocalOpen, setImportLocalOpen] = useState(false);
+  const [importLocalNote, setImportLocalNote] = useState('');
+  const [importLocalBusy, setImportLocalBusy] = useState(false);
+
   const selectedManaged = useMemo(
     () => (drawer.mode === 'managed' ? keys.find((k) => k.id === drawer.id) || null : null),
     [drawer, keys],
@@ -132,7 +137,10 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
       setImpSecret('');
       setImpError('');
     }
-  }, [drawer.mode]);
+    setImportLocalOpen(false);
+    setImportLocalNote('');
+    setImportLocalBusy(false);
+  }, [drawer.mode, selectedLocal?.name]);
 
   // Dismiss more menu on outside click / Escape
   useEffect(() => {
@@ -153,6 +161,9 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
     setMoreOpen(false);
     setImpSecret('');
     setImpError('');
+    setImportLocalOpen(false);
+    setImportLocalNote('');
+    setImportLocalBusy(false);
     setDrawer({ mode: 'closed' });
   };
 
@@ -226,6 +237,10 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
   const handleCreateManaged = async (e: React.FormEvent) => {
     e.preventDefault();
     if (createBusy) return;
+    if (!newKeyName.trim() || !newKeyNote.trim()) {
+      onNotify('请填写密钥名称和备注');
+      return;
+    }
     setCreateBusy(true);
     try {
       const r = await apiFetch<{ id?: string; name?: string }>('/api/v1/keys', {
@@ -254,12 +269,17 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
   const handleCreateLocal = async (e: React.FormEvent) => {
     e.preventDefault();
     if (createBusy) return;
+    const cleanComment = genLocalComment.trim();
+    if (!cleanComment) {
+      onNotify('请填写公钥注释 / 备注');
+      return;
+    }
     setCreateBusy(true);
     try {
       const finalName = genLocalName.trim() || makeSmartLocalName('key');
       const r = await apiFetch<{ name: string }>('/api/v1/local-keys/generate', {
         method: 'POST',
-        body: JSON.stringify({ name: finalName, algorithm: genLocalAlgo, comment: genLocalComment }),
+        body: JSON.stringify({ name: finalName, algorithm: genLocalAlgo, comment: cleanComment }),
       });
       setGenLocalName('');
       setGenLocalComment('');
@@ -276,6 +296,10 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
   const handleImportPasted = async (e: React.FormEvent) => {
     e.preventDefault();
     if (impBusy) return;
+    if (!impName.trim() || !impSecret.trim() || !impNote.trim()) {
+      setImpError('请完整填写密钥名称、私钥原文和备注');
+      return;
+    }
     setImpError('');
     setImpBusy(true);
     try {
@@ -457,7 +481,14 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                         <KeyRound className="w-4 h-4" />
                       </div>
                       <div className="min-w-0 flex-1">
-                        <div className="text-xs font-semibold text-slate-900 truncate">{k.name}</div>
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span className="text-xs font-semibold text-slate-900 truncate">{k.name}</span>
+                          {!k.note?.trim() && (
+                            <span className="shrink-0 px-1.5 py-0.5 rounded text-[10px] font-medium bg-amber-50 text-amber-700 border border-amber-200/80">
+                              待补备注
+                            </span>
+                          )}
+                        </div>
                         <div className={`text-[11px] truncate mt-0.5 ${inactive ? 'text-red-500' : 'text-slate-400'}`}>
                           {sub}
                         </div>
@@ -489,7 +520,14 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                           <KeyRound className="w-4 h-4" />
                         </div>
                         <div className="min-w-0">
-                          <div className="font-semibold text-slate-900 truncate">{k.name}</div>
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span className="font-semibold text-slate-900 truncate">{k.name}</span>
+                            {!k.note?.trim() && (
+                              <span className="shrink-0 px-1.5 py-0.5 rounded text-[10px] font-medium bg-amber-50 text-amber-700 border border-amber-200/80">
+                                待补备注
+                              </span>
+                            )}
+                          </div>
                           <div className="text-[11px] text-slate-400 truncate">
                             Type {keyAlgoLabel(k.key_type)} · {k.expires_at ? new Date(k.expires_at).toLocaleString() + ' 到期' : '长期有效'}
                           </div>
@@ -705,11 +743,12 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                       </div>
                     </div>
                     <div className="space-y-1">
-                      <label className="text-slate-500">备注（选填）</label>
+                      <label className="text-slate-500">备注 *</label>
                       <input
                         value={newKeyNote}
                         onChange={(e) => setNewKeyNote(e.target.value)}
-                        placeholder="例如：临时排查 Nginx 服务"
+                        required
+                        placeholder="例如：临时排查 Nginx 服务（写入公钥注释）"
                         className="w-full px-3 py-2 rounded-lg border border-slate-200 focus:border-[#1A85FF] outline-none"
                       />
                     </div>
@@ -762,11 +801,12 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                       </select>
                     </div>
                     <div className="space-y-1">
-                      <label className="text-slate-500">公钥注释（选填）</label>
+                      <label className="text-slate-500">公钥注释 / 备注 *</label>
                       <input
                         value={genLocalComment}
                         onChange={(e) => setGenLocalComment(e.target.value)}
-                        placeholder="例如：服务器 SSH 登录"
+                        required
+                        placeholder="例如：服务器 SSH 登录（写入 .pub 公钥末尾）"
                         className="w-full px-3 py-2 rounded-lg border border-slate-200 focus:border-[#1A85FF] outline-none"
                       />
                     </div>
@@ -778,7 +818,12 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                 <button
                   type="submit"
                   form="kd-create-key-form"
-                  disabled={createBusy}
+                  disabled={
+                    createBusy ||
+                    (drawer.target === 'managed'
+                      ? !newKeyName.trim() || !newKeyNote.trim()
+                      : !genLocalComment.trim())
+                  }
                   className="w-full py-2.5 rounded-lg bg-[#1A85FF] hover:bg-[#1474E6] text-white text-xs font-medium disabled:opacity-50"
                 >
                   {createBusy ? '生成中…' : '立即生成'}
@@ -852,11 +897,12 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                   />
                 </div>
                 <div className="space-y-1">
-                  <label className="text-slate-500">备注（选填）</label>
+                  <label className="text-slate-500">备注 *</label>
                   <input
                     value={impNote}
                     onChange={(e) => setImpNote(e.target.value)}
-                    placeholder="例如：从 Termius 导出"
+                    required
+                    placeholder="例如：从 Termius 导出（用途说明）"
                     className="w-full px-3 py-2 rounded-lg border border-slate-200 focus:border-[#1A85FF] outline-none"
                   />
                 </div>
@@ -869,7 +915,7 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                 <button
                   type="submit"
                   form="kd-import-key-form"
-                  disabled={impBusy}
+                  disabled={impBusy || !impName.trim() || !impSecret.trim() || !impNote.trim()}
                   className="w-full py-2.5 rounded-lg bg-[#1A85FF] hover:bg-[#1474E6] text-white text-xs font-medium disabled:opacity-50"
                 >
                   {impBusy ? '导入中…' : '加密导入'}
@@ -994,11 +1040,12 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                   </div>
 
                   <div className="space-y-1">
-                    <label className="text-slate-500">备注</label>
+                    <label className="text-slate-500">备注 *</label>
                     <input
                       value={editNote}
                       onChange={(e) => setEditNote(e.target.value)}
-                      placeholder="添加用途说明..."
+                      required
+                      placeholder="填写用途说明（同步写入公钥注释）"
                       className="w-full px-3 py-2 rounded-lg border border-slate-200 bg-white focus:border-[#1A85FF] outline-none"
                     />
                   </div>
@@ -1084,7 +1131,7 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                     <button
                       type="submit"
                       form="kd-edit-managed-form"
-                      disabled={editBusy || !editName.trim()}
+                      disabled={editBusy || !editName.trim() || !editNote.trim()}
                       className="w-full py-2 rounded-lg border border-slate-200 hover:bg-slate-50 text-slate-800 text-xs font-medium disabled:opacity-50"
                     >
                       {editBusy ? '保存中…' : '保存名称与备注'}
@@ -1193,35 +1240,78 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                 </div>
 
                 <div className="p-4 border-t border-slate-100 space-y-2 bg-white shrink-0">
-                  {lk.has_private && !alreadyImported && (
+                  {lk.has_private && !alreadyImported && !importLocalOpen && (
                     <button
                       type="button"
-                      onClick={() =>
-                        onAskConfirm({
-                          title: '存入密钥库（不影响原文件）',
-                          message:
-                            '将把 ' +
-                            lk.name +
-                            ' 复制一份并加密存入左侧「托管密钥」，便于使用「复制给 AI」、统一备注与托管认证。本机 ~/.ssh 原文件保持不变，也不会覆盖已有密钥。仅支持未设置口令的 Ed25519 私钥。',
-                          confirmText: '确认存入',
-                          onConfirm: async () => {
-                            try {
-                              await apiFetch('/api/v1/local-keys/import', {
-                                method: 'POST',
-                                body: JSON.stringify({ name: lk.name }),
-                              });
-                              onNotify('已加密存入托管密钥库');
-                              onReload();
-                            } catch (err: any) {
-                              onNotify(err.message || '导入失败');
-                            }
-                          },
-                        })
-                      }
+                      onClick={() => {
+                        setImportLocalOpen(true);
+                        setImportLocalNote('');
+                      }}
                       className="w-full py-2 rounded-lg border border-slate-200 hover:bg-slate-50 text-slate-700 text-xs font-medium"
                     >
                       存入托管密钥库
                     </button>
+                  )}
+                  {lk.has_private && !alreadyImported && importLocalOpen && (
+                    <form
+                      onSubmit={async (e) => {
+                        e.preventDefault();
+                        if (importLocalBusy || !importLocalNote.trim()) return;
+                        setImportLocalBusy(true);
+                        try {
+                          await apiFetch('/api/v1/local-keys/import', {
+                            method: 'POST',
+                            body: JSON.stringify({ name: lk.name, note: importLocalNote.trim() }),
+                          });
+                          setImportLocalOpen(false);
+                          setImportLocalNote('');
+                          onNotify('已加密存入托管密钥库');
+                          onReload();
+                        } catch (err: any) {
+                          onNotify(err.message || '导入失败');
+                        } finally {
+                          setImportLocalBusy(false);
+                        }
+                      }}
+                      className="p-3 rounded-lg bg-slate-50 border border-slate-200 space-y-2 text-xs"
+                    >
+                      <div className="text-[11px] text-slate-500 leading-relaxed">
+                        将复制一份并加密存入「托管密钥」（不会修改本机原文件，仅支持未设置口令的 Ed25519 私钥）。
+                      </div>
+                      <div className="space-y-1">
+                        <label className="text-slate-600 font-medium">
+                          备注 <span className="text-red-500">*</span>
+                        </label>
+                        <input
+                          value={importLocalNote}
+                          onChange={(e) => setImportLocalNote(e.target.value)}
+                          required
+                          autoFocus
+                          placeholder="例如：公司生产机登录 / 个人 VPS"
+                          className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white outline-none focus:border-[#1A85FF]"
+                        />
+                      </div>
+                      <div className="flex items-center justify-end gap-2">
+                        <button
+                          type="button"
+                          disabled={importLocalBusy}
+                          onClick={() => {
+                            setImportLocalOpen(false);
+                            setImportLocalNote('');
+                          }}
+                          className="px-2.5 py-1 rounded-md border border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
+                        >
+                          取消
+                        </button>
+                        <button
+                          type="submit"
+                          disabled={importLocalBusy || !importLocalNote.trim()}
+                          className="px-3 py-1 rounded-md bg-[#1A85FF] hover:bg-[#1474E6] text-white font-medium disabled:opacity-50"
+                        >
+                          {importLocalBusy ? '存入中…' : '确认存入'}
+                        </button>
+                      </div>
+                    </form>
                   )}
                   {lk.public_content && (
                     <button

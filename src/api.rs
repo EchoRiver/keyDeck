@@ -101,6 +101,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/servers/:id/keys/generate", post(generate_remote_key))
         .route("/api/v1/servers/:id/deploy-key", post(deploy_key_to_server))
         .route("/api/v1/servers/:id/revoke-key", post(revoke_key_from_server))
+        .route("/api/v1/servers/:id/update-key-comment", post(update_remote_key_comment))
         .route("/api/v1/servers/:id/accounts", get(list_remote_accounts))
         .route("/api/v1/servers/:id/accounts/:account/generate-key", post(generate_account_key))
         .route("/api/v1/servers/:id/remote-files", get(list_remote_files))
@@ -282,6 +283,7 @@ fn map_key_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<KeyView> {
 async fn list_keys(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Json<Vec<KeyView>>> {
     require_user(&state, &headers)?;
     let conn = state.db.lock().map_err(|_| err_resp(StatusCode::INTERNAL_SERVER_ERROR, "db error"))?;
+    sync_legacy_key_comments(&conn);
     let mut stmt = conn
         .prepare(
             "SELECT id, name, key_type, is_temporary, public_content, masked_preview, fingerprint, status, expires_at, tags, note, created_at, revoked_at
@@ -313,6 +315,88 @@ struct CreateKeyReq {
 }
 fn default_key_type() -> String { "api_key".into() }
 
+fn sanitize_ssh_comment(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_whitespace() { ' ' } else { c })
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn build_ssh_pub_comment(name: &str, note: &str) -> String {
+    let n = sanitize_ssh_comment(name);
+    let m = sanitize_ssh_comment(note);
+    match (n.is_empty(), m.is_empty()) {
+        (false, false) => format!("{n} - {m}"),
+        (false, true) => n,
+        (true, false) => m,
+        (true, true) => "keydeck".to_string(),
+    }
+}
+
+fn rewrite_openssh_pub_comment(pub_line: &str, comment: &str) -> String {
+    let mut parts = pub_line.split_whitespace();
+    let Some(algo) = parts.next() else {
+        return pub_line.trim().to_string();
+    };
+    let Some(b64) = parts.next() else {
+        return pub_line.trim().to_string();
+    };
+    let c = sanitize_ssh_comment(comment);
+    if c.is_empty() {
+        format!("{algo} {b64}")
+    } else {
+        format!("{algo} {b64} {c}")
+    }
+}
+
+fn extract_openssh_pubkey_body(pub_line: &str) -> Option<(String, String)> {
+    let mut parts = pub_line.split_whitespace();
+    let algo = parts.next()?;
+    let b64 = parts.next()?;
+    Some((algo.to_string(), b64.to_string()))
+}
+
+fn openssh_pub_comment_is_missing_or_default(pub_line: &str) -> bool {
+    let mut parts = pub_line.split_whitespace();
+    if parts.next().is_none() || parts.next().is_none() {
+        return false;
+    }
+    let comment = parts.collect::<Vec<_>>().join(" ");
+    comment.is_empty() || comment.eq_ignore_ascii_case("keydeck")
+}
+
+fn sync_legacy_key_comments(conn: &rusqlite::Connection) {
+    let rows: Vec<(String, String, String, String)> = match conn.prepare(
+        "SELECT id, name, note, public_content FROM keys WHERE public_content IS NOT NULL AND TRIM(public_content) != ''",
+    ) {
+        Ok(mut stmt) => stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .ok()
+            .map(|it| it.filter_map(Result::ok).collect())
+            .unwrap_or_default(),
+        Err(_) => return,
+    };
+    for (id, name, note, pub_content) in rows {
+        if !openssh_pub_comment_is_missing_or_default(&pub_content) {
+            continue;
+        }
+        let target_comment = build_ssh_pub_comment(&name, &note);
+        if target_comment.eq_ignore_ascii_case("keydeck") {
+            continue;
+        }
+        let rewritten = rewrite_openssh_pub_comment(&pub_content, &target_comment);
+        if rewritten != pub_content.trim() {
+            let _ = conn.execute(
+                "UPDATE keys SET public_content = ?1 WHERE id = ?2",
+                params![rewritten, id],
+            );
+        }
+    }
+}
+
 async fn create_key(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -323,9 +407,20 @@ async fn create_key(
     if name.is_empty() {
         return Err(err_resp(StatusCode::BAD_REQUEST, "密钥名称不能为空"));
     }
+    let note = req.note.trim();
+    if note.is_empty() {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "请填写备注（用途说明）"));
+    }
 
-    let (secret_plain, pub_opt, fp) = generate_secret(&req.key_type, req.prefix.as_deref(), req.length.unwrap_or(32))
-        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, format!("凭据生成失败：{e}")))?;
+    let (secret_plain, pub_opt, fp) = if req.key_type == "ssh_ed25519" {
+        let comment = build_ssh_pub_comment(name, note);
+        let kp = generate_ssh_keypair("ed25519", &comment, None)
+            .map_err(|e| err_resp(StatusCode::BAD_REQUEST, format!("凭据生成失败：{e}")))?;
+        (kp.private_pem, Some(kp.public_openssh), kp.fingerprint)
+    } else {
+        generate_secret(&req.key_type, req.prefix.as_deref(), req.length.unwrap_or(32))
+            .map_err(|e| err_resp(StatusCode::BAD_REQUEST, format!("凭据生成失败：{e}")))?
+    };
     let secret_enc = state.crypto.encrypt(&secret_plain)
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let masked = mask_secret(&secret_plain);
@@ -460,14 +555,25 @@ async fn update_key(
         return Err(err_resp(StatusCode::BAD_REQUEST, "密钥名称长度需在 1 到 64 个字符之间"));
     }
     let note = req.note.unwrap_or_default().trim().to_string();
+    if note.is_empty() {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "请填写备注（用途说明）"));
+    }
     let now = Utc::now().to_rfc3339();
     let conn = state.db.lock().map_err(|_| err_resp(StatusCode::INTERNAL_SERVER_ERROR, "db error"))?;
-    let old_name: String = conn
-        .query_row("SELECT name FROM keys WHERE id = ?1", params![id], |r| r.get(0))
+    let (old_name, old_pub): (String, Option<String>) = conn
+        .query_row(
+            "SELECT name, public_content FROM keys WHERE id = ?1",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
         .map_err(|_| err_resp(StatusCode::NOT_FOUND, "密钥不存在"))?;
+    let next_pub = old_pub.map(|p| {
+        let comment = build_ssh_pub_comment(name, &note);
+        rewrite_openssh_pub_comment(&p, &comment)
+    });
     conn.execute(
-        "UPDATE keys SET name = ?1, note = ?2, updated_at = ?3 WHERE id = ?4",
-        params![name, note, now, id],
+        "UPDATE keys SET name = ?1, note = ?2, public_content = ?3, updated_at = ?4 WHERE id = ?5",
+        params![name, note, next_pub, now, id],
     )
     .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     audit::record(
@@ -713,7 +819,11 @@ async fn generate_local_key(
         return Err(err_resp(StatusCode::CONFLICT, format!("同名密钥 {safe_name} 已存在，默认禁止覆盖")));
     }
 
-    let kp = generate_ssh_keypair(&req.algorithm, &req.comment, req.passphrase.as_deref())
+    let comment = sanitize_ssh_comment(&req.comment);
+    if comment.is_empty() {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "请填写公钥注释 / 备注"));
+    }
+    let kp = generate_ssh_keypair(&req.algorithm, &comment, req.passphrase.as_deref())
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
 
     std::fs::write(&priv_path, &kp.private_pem)
@@ -737,6 +847,13 @@ async fn generate_local_key(
 #[derive(Deserialize)]
 struct LocalKeyNameReq {
     name: String,
+}
+
+#[derive(Deserialize)]
+struct ImportLocalKeyReq {
+    name: String,
+    #[serde(default)]
+    note: String,
 }
 
 #[derive(Deserialize)]
@@ -792,13 +909,23 @@ async fn import_pasted_key(
     if raw.is_empty() || raw.len() > 32 * 1024 {
         return Err(err_resp(StatusCode::BAD_REQUEST, "请粘贴有效的 OpenSSH 私钥内容"));
     }
+    let note = req.note.unwrap_or_default().trim().to_string();
+    if note.is_empty() {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "请填写备注（用途说明）"));
+    }
     let normalized = normalize_pasted_openssh_pem(raw);
     let key = crate::terminal::identity::parse_managed_key(&normalized)
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
-    let pub_text = key
+    let existing_comment = key.comment().trim();
+    let pub_raw = key
         .public_key()
         .to_openssh()
         .map_err(|_| err_resp(StatusCode::BAD_REQUEST, "无法从私钥生成对应公钥"))?;
+    let pub_text = if existing_comment.is_empty() || existing_comment.eq_ignore_ascii_case("keydeck") {
+        rewrite_openssh_pub_comment(&pub_raw, &build_ssh_pub_comment(name, &note))
+    } else {
+        pub_raw
+    };
     let fp = key.public_key().fingerprint(ssh_key::HashAlg::Sha256).to_string();
     let secret_enc = state
         .crypto
@@ -815,7 +942,6 @@ async fn import_pasted_key(
     };
     let now_s = now.to_rfc3339();
     let masked = mask_secret(&normalized);
-    let note = req.note.unwrap_or_default().trim().to_string();
     let conn = state.db.lock().map_err(|_| err_resp(StatusCode::INTERNAL_SERVER_ERROR, "db error"))?;
     conn.execute(
         "INSERT INTO keys (id, name, key_type, is_temporary, secret_enc, public_content, masked_preview, fingerprint, status, expires_at, tags, note, created_by, created_at, updated_at)
@@ -830,11 +956,15 @@ async fn import_pasted_key(
 async fn import_local_key(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(req): Json<LocalKeyNameReq>,
+    Json(req): Json<ImportLocalKeyReq>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let user = require_user(&state, &headers)?;
     let safe_name = validate_key_filename(&req.name)
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let note = req.note.trim();
+    if note.is_empty() {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "请填写备注（用途说明）"));
+    }
     let dir = state.config.local_keys_path();
     let priv_path = dir.join(&safe_name);
     if !priv_path.exists() {
@@ -844,8 +974,9 @@ async fn import_local_key(
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let key = crate::terminal::identity::parse_managed_key(&priv_text)
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
-    let pub_text = key.public_key().to_openssh()
+    let pub_raw = key.public_key().to_openssh()
         .map_err(|_| err_resp(StatusCode::BAD_REQUEST, "无法从私钥生成对应公钥"))?;
+    let pub_text = rewrite_openssh_pub_comment(&pub_raw, &build_ssh_pub_comment(&safe_name, note));
     let fp = key.public_key().fingerprint(ssh_key::HashAlg::Sha256).to_string();
     let secret_enc = state.crypto.encrypt(&priv_text)
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -855,8 +986,8 @@ async fn import_local_key(
     let conn = state.db.lock().map_err(|_| err_resp(StatusCode::INTERNAL_SERVER_ERROR, "db error"))?;
     conn.execute(
         "INSERT INTO keys (id, name, key_type, is_temporary, secret_enc, public_content, masked_preview, fingerprint, status, tags, note, created_by, created_at, updated_at)
-         VALUES (?1, ?2, 'ssh_ed25519', 0, ?3, ?4, ?5, ?6, 'active', '[\"imported\"]', 'imported from local ssh dir', ?7, ?8, ?8)",
-        params![id, safe_name, secret_enc, pub_text, masked, fp, user.id, now],
+         VALUES (?1, ?2, 'ssh_ed25519', 0, ?3, ?4, ?5, ?6, 'active', '[\"imported\"]', ?7, ?8, ?9, ?9)",
+        params![id, safe_name, secret_enc, pub_text, masked, fp, note, user.id, now],
     ).map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     audit::record(&conn, Some(user.id), "127.0.0.1", "local_key.import", &safe_name, "success", json!({ "fingerprint": fp }));
     Ok(Json(json!({ "id": id, "name": safe_name, "fingerprint": fp })))
@@ -1844,17 +1975,14 @@ async fn scan_remote_keys(
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let (fp, comment, algo, is_valid_key) = match ssh_key::AuthorizedKeys::new(line).next() {
-            Some(Ok(entry)) => {
-                let pk = entry.public_key();
-                (
-                    pk.fingerprint(ssh_key::HashAlg::Sha256).to_string(),
-                    if pk.comment().is_empty() { None } else { Some(pk.comment().to_string()) },
-                    pk.algorithm().to_string(),
-                    true,
-                )
-            },
-            _ => (
+        let (fp, comment, algo, is_valid_key) = match parse_authorized_key_pubkey(line) {
+            Some(pk) => (
+                pk.fingerprint(ssh_key::HashAlg::Sha256).to_string(),
+                if pk.comment().is_empty() { None } else { Some(pk.comment().to_string()) },
+                pk.algorithm().to_string(),
+                true,
+            ),
+            None => (
                 format!("SHA256:{}", &sha256_hex(line.as_bytes())[..16]),
                 None,
                 "非标准行".to_string(),
@@ -1942,7 +2070,13 @@ async fn generate_remote_key(
     let user = require_user(&state, &headers)?;
     let safe_name = validate_key_filename(&req.name)
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
-    let kp = generate_ssh_keypair(&req.algorithm, &req.comment, None)
+    let clean_comment = sanitize_ssh_comment(&req.comment);
+    let comment = if clean_comment.is_empty() {
+        sanitize_ssh_comment(&safe_name)
+    } else {
+        clean_comment
+    };
+    let kp = generate_ssh_keypair(&req.algorithm, &comment, None)
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
     let conn = state.db.lock().map_err(|_| err_resp(StatusCode::INTERNAL_SERVER_ERROR, "db error"))?;
     audit::record(&conn, Some(user.id), "127.0.0.1", "server.key_generate", &format!("{id}:{safe_name}"), "success", json!({ "algorithm": kp.algorithm, "append_authorized_keys": req.append_authorized_keys }));
@@ -2005,17 +2139,27 @@ async fn deploy_key_to_server(
         return Err(err_resp(StatusCode::CONFLICT, "主机、跳板机或公钥已变更，请刷新后重新确认授权"));
     }
     let (pub_line, fingerprint, algorithm, comment) = validate_openssh_pubkey(&raw_pub)?;
+    if source_label == "manual" && comment.as_deref().map(str::trim).unwrap_or("").is_empty() {
+        return Err(err_resp(
+            StatusCode::BAD_REQUEST,
+            "手动部署的公钥缺少注释（备注），请补充用途或归属人后再部署",
+        ));
+    }
+    let key_body = extract_openssh_pubkey_body(&pub_line)
+        .map(|(a, b)| format!("{a} {b}"))
+        .unwrap_or_else(|| pub_line.clone());
     let fallback_cmd = {
         let escaped = pub_line.replace('\'', "'\\''");
+        let escaped_body = key_body.replace('\'', "'\\''");
         let id_flag = server.identity_file_path.as_deref().filter(|p| !p.trim().is_empty()).map(|p| format!("-i \"{p}\" ")).unwrap_or_default();
         let jump_flag = server.proxy_jump.as_deref().filter(|p| !p.trim().is_empty()).map(|p| format!("-J {p} ")).unwrap_or_default();
         format!(
-            "ssh {id_flag}{jump_flag}-p {} {}@{} \"mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys && (grep -qxF '{}' ~/.ssh/authorized_keys || printf '%s\\n' '{}' >> ~/.ssh/authorized_keys)\"",
-            server.port, server.username, server.host, escaped, escaped
+            "ssh {id_flag}{jump_flag}-p {} {}@{} \"mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys && (grep -Fq '{}' ~/.ssh/authorized_keys || printf '%s\\n' '{}' >> ~/.ssh/authorized_keys)\"",
+            server.port, server.username, server.host, escaped_body, escaped
         )
     };
 
-    let remote_script = "set -e; KEY=$(cat); [ -n \"$KEY\" ] || exit 1; mkdir -p ~/.ssh && chmod 700 ~/.ssh && AK=~/.ssh/authorized_keys && touch \"$AK\" && chmod 600 \"$AK\"; if grep -qxF \"$KEY\" \"$AK\"; then echo KEYDECK_ALREADY_EXISTS; else [ ! -s \"$AK\" ] || [ -z \"$(tail -c1 \"$AK\")\" ] || printf '\\n' >> \"$AK\"; printf '%s\\n' \"$KEY\" >> \"$AK\" && chmod 600 \"$AK\" && echo KEYDECK_ADDED; fi";
+    let remote_script = "set -ef; KEY=$(cat); [ -n \"$KEY\" ] || exit 1; set -- $KEY; KEY_ALGO=$1; KEY_DATA=$2; [ -n \"$KEY_ALGO\" ] && [ -n \"$KEY_DATA\" ] || exit 1; mkdir -p ~/.ssh && chmod 700 ~/.ssh && AK=~/.ssh/authorized_keys && touch \"$AK\" && chmod 600 \"$AK\"; if awk -v algo=\"$KEY_ALGO\" -v data=\"$KEY_DATA\" '/^[[:space:]]*#/||/^[[:space:]]*$/{next}{for(i=1;i<NF;i++)if($i==algo&&$(i+1)==data){f=1;exit 0}}END{exit(f?0:1)}' \"$AK\"; then echo KEYDECK_ALREADY_EXISTS; else [ ! -s \"$AK\" ] || [ -z \"$(tail -c1 \"$AK\")\" ] || printf '\\n' >> \"$AK\"; printf '%s\\n' \"$KEY\" >> \"$AK\" && chmod 600 \"$AK\" && echo KEYDECK_ADDED; fi";
     let res = run_ssh_command_with_pw(&state, &server, remote_script, Some(format!("{pub_line}\n").as_bytes())).await;
 
     match res {
@@ -2088,7 +2232,7 @@ async fn revoke_key_from_server(
         load_server_by_id(&conn, &id)?
     };
 
-    let remote_script = "set -e; TARGET=$(cat); [ -n \"$TARGET\" ] || exit 1; AK=~/.ssh/authorized_keys; [ -f \"$AK\" ] || { echo KEYDECK_NOT_FOUND; exit 0; }; cp \"$AK\" \"$AK.keydeck.bak\" && chmod 600 \"$AK.keydeck.bak\"; TMP=$(mktemp); FOUND=0; while IFS= read -r line || [ -n \"$line\" ]; do clean=$(printf '%s' \"$line\" | tr -d '\\r'); if [ \"$clean\" = \"$TARGET\" ]; then FOUND=1; else printf '%s\\n' \"$clean\" >> \"$TMP\"; fi; done < \"$AK\"; if [ \"$FOUND\" -eq 1 ]; then mv \"$TMP\" \"$AK\" && chmod 600 \"$AK\" && echo KEYDECK_REMOVED; else rm -f \"$TMP\" && echo KEYDECK_NOT_FOUND; fi";
+    let remote_script = "set -e; TARGET=$(cat); [ -n \"$TARGET\" ] || exit 1; AK=~/.ssh/authorized_keys; [ -f \"$AK\" ] || { echo KEYDECK_NOT_FOUND; exit 0; }; cp \"$AK\" \"$AK.keydeck.bak\" && chmod 600 \"$AK.keydeck.bak\"; TMP=$(mktemp \"$AK.tmp.XXXXXX\"); trap 'rm -f \"$TMP\"' EXIT; FOUND=0; while IFS= read -r line || [ -n \"$line\" ]; do clean=$(printf '%s' \"$line\" | tr -d '\\r'); trimmed=$(printf '%s' \"$clean\" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'); if [ \"$trimmed\" = \"$TARGET\" ]; then FOUND=1; else printf '%s\\n' \"$clean\" >> \"$TMP\"; fi; done < \"$AK\"; if [ \"$FOUND\" -eq 1 ]; then chmod 600 \"$TMP\" && mv \"$TMP\" \"$AK\" && echo KEYDECK_REMOVED; else echo KEYDECK_NOT_FOUND; fi";
     let (ok, stdout, stderr) = run_ssh_command_with_pw(&state, &server, remote_script, Some(format!("{target_line}\n").as_bytes()))
         .await
         .map_err(|e| err_resp(StatusCode::BAD_GATEWAY, e))?;
@@ -2120,6 +2264,172 @@ async fn revoke_key_from_server(
             "已从服务器 authorized_keys 移除该公钥（已在服务器保留 .keydeck.bak 备份）"
         } else {
             "服务器 authorized_keys 中未找到完全匹配的公钥行"
+        },
+    })))
+}
+
+fn parse_authorized_key_pubkey(line: &str) -> Option<ssh_key::PublicKey> {
+    let line = line.trim();
+    if line.is_empty() || line.starts_with('#') {
+        return None;
+    }
+    if let Some(Ok(entry)) = ssh_key::AuthorizedKeys::new(line).next() {
+        return Some(entry.public_key().clone());
+    }
+    let bytes = line.as_bytes();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && in_quotes {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_quotes = !in_quotes;
+            i += 1;
+            continue;
+        }
+        if !in_quotes && b.is_ascii_whitespace() {
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() {
+                if let Ok(pk) = ssh_key::PublicKey::from_openssh(&line[i..]) {
+                    return Some(pk);
+                }
+            }
+            break;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn rewrite_authorized_keys_line_comment(
+    raw_line: &str,
+    new_comment: &str,
+) -> Result<(String, String, Option<String>, String), String> {
+    let target = raw_line.trim();
+    if target.is_empty() || target.contains('\n') || target.contains('\r') {
+        return Err("无效的目标公钥行".into());
+    }
+    let clean_comment = sanitize_ssh_comment(new_comment);
+    if clean_comment.is_empty() || clean_comment.chars().count() > 128 {
+        return Err("备注长度需在 1 到 128 个字符之间".into());
+    }
+    let pk = parse_authorized_key_pubkey(target)
+        .ok_or_else(|| "无法解析该公钥行（非标准 OpenSSH 公钥不支持修改备注）".to_string())?;
+    let orig_fp = pk.fingerprint(ssh_key::HashAlg::Sha256).to_string();
+    let old_comment = if pk.comment().is_empty() {
+        None
+    } else {
+        Some(pk.comment().to_string())
+    };
+    let pk_openssh = pk
+        .to_openssh()
+        .map_err(|_| "无法序列化公钥主体".to_string())?;
+    let (_, b64) = extract_openssh_pubkey_body(&pk_openssh)
+        .ok_or_else(|| "无法定位公钥主体内容".to_string())?;
+    let b64_pos = target
+        .find(&b64)
+        .ok_or_else(|| "无法在原始公钥行中定位密钥主体".to_string())?;
+    let prefix = &target[..b64_pos + b64.len()];
+    let rewritten = format!("{prefix} {clean_comment}");
+
+    // Safety verification: rewritten line must parse to the exact same key fingerprint and expected comment
+    let verified = parse_authorized_key_pubkey(&rewritten)
+        .ok_or_else(|| "重写后的公钥行校验失败".to_string())?;
+    let verified_fp = verified.fingerprint(ssh_key::HashAlg::Sha256).to_string();
+    if verified_fp != orig_fp || verified.comment() != clean_comment {
+        return Err("重写后的公钥指纹校验不一致，已中止修改".into());
+    }
+    Ok((rewritten, orig_fp, old_comment, clean_comment))
+}
+
+#[derive(Deserialize)]
+struct UpdateServerKeyCommentReq {
+    raw_line: String,
+    comment: String,
+    fingerprint: Option<String>,
+}
+
+async fn update_remote_key_comment(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<UpdateServerKeyCommentReq>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let user = require_user(&state, &headers)?;
+    let target_line = req.raw_line.trim().to_string();
+    let (new_line, fp, old_comment, clean_comment) =
+        rewrite_authorized_keys_line_comment(&target_line, &req.comment)
+            .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
+    if let Some(expected_fp) = req.fingerprint.as_deref().filter(|s| !s.trim().is_empty()) {
+        if expected_fp.trim() != fp {
+            return Err(err_resp(StatusCode::CONFLICT, "公钥指纹与原记录不匹配，请重新扫描后再试"));
+        }
+    }
+    if new_line == target_line {
+        return Ok(Json(json!({
+            "ok": true,
+            "updated": false,
+            "comment": clean_comment,
+            "message": "公钥备注未变化",
+        })));
+    }
+
+    let server = {
+        let conn = state.db.lock().map_err(|_| err_resp(StatusCode::INTERNAL_SERVER_ERROR, "db error"))?;
+        load_server_by_id(&conn, &id)?
+    };
+
+    let remote_script = "set -e; IFS= read -r TARGET || exit 1; IFS= read -r REPL || exit 1; [ -n \"$TARGET\" ] && [ -n \"$REPL\" ] || exit 1; AK=~/.ssh/authorized_keys; [ -f \"$AK\" ] || { echo KEYDECK_NOT_FOUND; exit 0; }; cp \"$AK\" \"$AK.keydeck.bak\" && chmod 600 \"$AK.keydeck.bak\"; TMP=$(mktemp \"$AK.tmp.XXXXXX\"); trap 'rm -f \"$TMP\"' EXIT; FOUND=0; while IFS= read -r line || [ -n \"$line\" ]; do clean=$(printf '%s' \"$line\" | tr -d '\\r'); trimmed=$(printf '%s' \"$clean\" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'); if [ \"$FOUND\" -eq 0 ] && [ \"$trimmed\" = \"$TARGET\" ]; then printf '%s\\n' \"$REPL\" >> \"$TMP\"; FOUND=1; else printf '%s\\n' \"$clean\" >> \"$TMP\"; fi; done < \"$AK\"; if [ \"$FOUND\" -eq 1 ]; then chmod 600 \"$TMP\" && mv \"$TMP\" \"$AK\" && echo KEYDECK_UPDATED; else echo KEYDECK_NOT_FOUND; fi";
+    let stdin_payload = format!("{target_line}\n{new_line}\n");
+    let (ok, stdout, stderr) = run_ssh_command_with_pw(&state, &server, remote_script, Some(stdin_payload.as_bytes()))
+        .await
+        .map_err(|e| err_resp(StatusCode::BAD_GATEWAY, e))?;
+
+    if !ok {
+        return Err(err_resp(
+            StatusCode::BAD_GATEWAY,
+            format!("SSH 修改备注失败：{}", if stderr.trim().is_empty() { "认证未通过或无写入权限" } else { stderr.trim() }),
+        ));
+    }
+
+    let updated = stdout.contains("KEYDECK_UPDATED");
+    if let Ok(conn) = state.db.lock() {
+        audit::record(
+            &conn,
+            Some(user.id),
+            "127.0.0.1",
+            "server.update_key_comment",
+            &server.name,
+            if updated { "success" } else { "noop" },
+            json!({
+                "fingerprint": fp,
+                "old_comment": old_comment,
+                "new_comment": clean_comment,
+            }),
+        );
+    }
+
+    Ok(Json(json!({
+        "ok": true,
+        "updated": updated,
+        "comment": clean_comment,
+        "fingerprint": fp,
+        "message": if updated {
+            "已更新服务器 authorized_keys 公钥备注（已自动备份 .keydeck.bak）"
+        } else {
+            "服务器 authorized_keys 中未找到完全匹配的公钥行，请刷新扫描后重试"
         },
     })))
 }
@@ -2243,11 +2553,11 @@ async fn generate_account_key(
         load_server_by_id(&conn, &id)?
     };
 
-    let comment = if req.note.trim().is_empty() {
-        format!("{account}@{}", server.name)
-    } else {
-        format!("{account}@{} {}", server.name, req.note.trim())
-    };
+    let note = req.note.trim().to_string();
+    if note.is_empty() {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "请填写备注（用途说明）"));
+    }
+    let comment = build_ssh_pub_comment(&format!("{account}@{}", server.name), &note);
     let kp = generate_ssh_keypair("ed25519", &comment, None)
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
@@ -2266,11 +2576,6 @@ async fn generate_account_key(
     let key_id = uuid::Uuid::new_v4().to_string();
     let tags_json = serde_json::to_string(&vec![format!("account:{account}"), format!("server:{}", server.name)])
         .unwrap_or_else(|_| "[]".into());
-    let note = if req.note.trim().is_empty() {
-        format!("服务器 {} / 账号 {} 专用密钥", server.name, account)
-    } else {
-        req.note.trim().to_string()
-    };
 
     {
         let conn = state.db.lock().map_err(|_| err_resp(StatusCode::INTERNAL_SERVER_ERROR, "db error"))?;
@@ -2292,13 +2597,17 @@ async fn generate_account_key(
     }
 
     let escaped_pub = kp.public_openssh.replace('\'', "'\\''");
+    let key_body = extract_openssh_pubkey_body(&kp.public_openssh)
+        .map(|(a, b)| format!("{a} {b}"))
+        .unwrap_or_else(|| kp.public_openssh.clone());
+    let escaped_body = key_body.replace('\'', "'\\''");
     let home_expr = if account == "root" {
         "/root".to_string()
     } else {
         format!("/home/{account}")
     };
     let fallback_cmd = format!(
-        "mkdir -p {home_expr}/.ssh && chmod 700 {home_expr}/.ssh && AK={home_expr}/.ssh/authorized_keys && touch \"$AK\" && chmod 600 \"$AK\" && (grep -qxF '{escaped_pub}' \"$AK\" || printf '%s\\n' '{escaped_pub}' >> \"$AK\") && chown -R {account}:{account} {home_expr}/.ssh"
+        "mkdir -p {home_expr}/.ssh && chmod 700 {home_expr}/.ssh && AK={home_expr}/.ssh/authorized_keys && touch \"$AK\" && chmod 600 \"$AK\" && (grep -Fq '{escaped_body}' \"$AK\" || printf '%s\\n' '{escaped_pub}' >> \"$AK\") && chown -R {account}:{account} {home_expr}/.ssh"
     );
 
     let mut deployed = false;
@@ -2307,12 +2616,13 @@ async fn generate_account_key(
     if req.deploy_now {
         let q_acc = posix_shell_quote(&account);
         let remote_script = format!(
-            "set -e; KEY=$(cat); [ -n \"$KEY\" ] || exit 1; \
+            "set -ef; KEY=$(cat); [ -n \"$KEY\" ] || exit 1; \
+             set -- $KEY; KEY_ALGO=$1; KEY_DATA=$2; [ -n \"$KEY_ALGO\" ] && [ -n \"$KEY_DATA\" ] || exit 1; \
              TARGET_HOME=$(getent passwd {q_acc} | cut -d: -f6); \
              [ -n \"$TARGET_HOME\" ] || {{ echo KEYDECK_NO_HOME; exit 1; }}; \
              SSH_DIR=\"$TARGET_HOME/.ssh\"; AK=\"$SSH_DIR/authorized_keys\"; \
              mkdir -p -- \"$SSH_DIR\" && chmod 700 \"$SSH_DIR\" && touch \"$AK\" && chmod 600 \"$AK\"; \
-             if ! grep -qxF \"$KEY\" \"$AK\"; then \
+             if ! awk -v algo=\"$KEY_ALGO\" -v data=\"$KEY_DATA\" '/^[[:space:]]*#/||/^[[:space:]]*$/{{next}}{{for(i=1;i<NF;i++)if($i==algo&&$(i+1)==data){{f=1;exit 0}}}}END{{exit(f?0:1)}}' \"$AK\"; then \
                [ ! -s \"$AK\" ] || [ -z \"$(tail -c1 \"$AK\")\" ] || printf '\\n' >> \"$AK\"; \
                printf '%s\\n' \"$KEY\" >> \"$AK\"; \
              fi; \
