@@ -662,8 +662,8 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                 <div className="inline-flex items-center gap-1 text-[11px]">
                   {([
                     ['all', `全部 ${localRows.length}`],
-                    ['used', `已关联 ${usedLocalCount}`],
-                    ['unused', `未关联 ${unusedLocalCount}`],
+                    ['used', `使用中 ${usedLocalCount}`],
+                    ['unused', `未使用 ${unusedLocalCount}`],
                   ] as const).map(([val, label]) => (
                     <button
                       key={val}
@@ -692,7 +692,7 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                   const selected = drawer.mode === 'local' && drawer.name === lk.name;
                   const remark = resolveLocalRemark(lk);
                   const sub = `Type ${keyAlgoLabel('', lk.name)}${
-                    usedBy.length ? ` · 已关联 ${usedBy.map((s) => s.name).join('、')}` : ' · 未关联'
+                    usedBy.length ? ` · 用于 ${usedBy.map((s) => s.name).join('、')}` : ' · 暂无主机使用'
                   }`;
                   return (
                     <div
@@ -756,7 +756,7 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                             )}
                           </div>
                           <div className={`text-[11px] truncate ${usedBy.length ? 'text-[#0B5ED7]' : 'text-slate-400'}`}>
-                            {usedBy.length ? `已关联：${usedBy.map((s) => s.name).join('、')}` : '未关联主机'}
+                            {usedBy.length ? `用于：${usedBy.map((s) => s.name).join('、')}` : '暂无主机使用'}
                           </div>
                         </div>
                       </div>
@@ -1236,7 +1236,7 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                   )}
 
                   <div className="space-y-1.5">
-                    <label className="text-slate-500">关联主机</label>
+                    <label className="text-slate-500">使用中的主机</label>
                     <div className="flex flex-wrap gap-1.5">
                       {refHosts.length > 0 ? (
                         refHosts.map((s) => (
@@ -1245,7 +1245,7 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                           </span>
                         ))
                       ) : (
-                        <span className="text-slate-400">暂无关联主机</span>
+                        <span className="text-slate-400">暂无主机使用</span>
                       )}
                     </div>
                   </div>
@@ -1406,7 +1406,7 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                   </div>
 
                   <div className="space-y-1.5">
-                    <label className="text-slate-500">关联主机</label>
+                    <label className="text-slate-500">使用中的主机</label>
                     <div className="flex flex-wrap gap-1.5">
                       {usedBy.length > 0 ? (
                         usedBy.map((s) => (
@@ -1415,7 +1415,7 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                           </span>
                         ))
                       ) : (
-                        <span className="text-slate-400">暂无关联主机</span>
+                        <span className="text-slate-400">暂无主机使用</span>
                       )}
                     </div>
                   </div>

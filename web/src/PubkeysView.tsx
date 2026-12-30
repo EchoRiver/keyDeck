@@ -868,7 +868,7 @@ export const PubkeysView: React.FC<PubkeysViewProps> = ({
                                 )}
                                 {usedBy.length > 0 && (
                                   <span className="text-[11px] text-slate-400 truncate">
-                                    · 关联：{usedBy.map((s) => s.name).join('、')}
+                                    · 用于：{usedBy.map((s) => s.name).join('、')}
                                   </span>
                                 )}
                               </div>
