@@ -6,7 +6,7 @@ import {binding,readableError,type ServiceProps} from './serviceChannel';
 import {checkpoints,type Checkpoint} from './checkpoints';
 import {RecoveryCenter,human,outputFile} from './RecoveryCenter';
 import {listDirectory,transfer,type Directory,type Entry,type Task} from './transfers';
-import type {ServerItem} from './api';
+import {apiFetch,apiFetchBlob,type ServerItem} from './api';
 
 const sorter=new Intl.Collator('zh',{numeric:true});
 const compare=(a:Entry,b:Entry)=>Number(b.kind==='dir')-Number(a.kind==='dir')||sorter.compare(a.name,b.name);
@@ -15,7 +15,25 @@ const parent=(path:string)=>path.replace(/\/[^/]+\/?$/,'')||'/';
 const busy=(t:Task)=>['queued','running','paused'].includes(t.state);
 const label={queued:'等待中',running:'传输中',paused:'已暂停',failed:'失败',done:'已完成',cancelled:'已取消'};
 type Running={id:number;abort:AbortController;paused:boolean;wake?:()=>void};
-type Local=Entry&{file?:File;handle?:FileSystemFileHandle|FileSystemDirectoryHandle};
+type Local=Entry&{path?:string;file?:File;handle?:FileSystemFileHandle|FileSystemDirectoryHandle};
+type LocalFsResp={
+  path:string;
+  parent:string|null;
+  drives:string[];
+  quick_places:Array<{name:string;path:string}>;
+  entries:Array<{name:string;path:string;kind:Entry['kind'];size:number|null;modified?:number|null}>;
+  omitted:number;
+};
+function shortTime(sec?:number){
+  if(!sec)return '';
+  const d=new Date(sec*1000);
+  if(Number.isNaN(d.getTime()))return '';
+  const mm=String(d.getMonth()+1).padStart(2,'0');
+  const dd=String(d.getDate()).padStart(2,'0');
+  const hh=String(d.getHours()).padStart(2,'0');
+  const mi=String(d.getMinutes()).padStart(2,'0');
+  return `${mm}-${dd} ${hh}:${mi}`;
+}
 type PickerWindow=Window & {showDirectoryPicker?:()=>Promise<FileSystemDirectoryHandle>;showSaveFilePicker?:(o:{suggestedName:string})=>Promise<FileSystemFileHandle>};
 const picker=window as PickerWindow;
 const icon='p-1.5 rounded-md hover:bg-slate-100 hover:text-blue-600 disabled:opacity-30';
@@ -54,6 +72,17 @@ export function SftpManager({owner,recoveryOpen,showRecovery,onCount,focusFiles,
   const listing=useRef<AbortController>();
   const [local,setLocal]=useState<Local[]>([]);
   const [trail,setTrail]=useState<FileSystemDirectoryHandle[]>([]);
+  const [localMode,setLocalMode]=useState<'native'|'handle'|'picked'>('picked');
+  const [localDirPath,setLocalDirPath]=useState('');
+  const [localPathInput,setLocalPathInput]=useState('');
+  const [localParent,setLocalParent]=useState<string|null>(null);
+  const [localDrives,setLocalDrives]=useState<string[]>([]);
+  const [localQuickPlaces,setLocalQuickPlaces]=useState<Array<{name:string;path:string}>>([]);
+  const [localOmitted,setLocalOmitted]=useState(0);
+  const [localLoading,setLocalLoading]=useState(false);
+  const [localError,setLocalError]=useState('');
+  const [localReadingPath,setLocalReadingPath]=useState<string|null>(null);
+  const localLoadedOnce=useRef(false);
   const [localFilter,setLocalFilter]=useState('');
   const [dragging,setDragging]=useState(false);
   const input=useRef<HTMLInputElement>(null);
@@ -79,6 +108,8 @@ export function SftpManager({owner,recoveryOpen,showRecovery,onCount,focusFiles,
   const activeIds=JSON.stringify(Array.from(new Set(tasks.filter(busy).map(t=>t.server.id))));
   useEffect(()=>{onBusy(JSON.parse(activeIds));},[activeIds]);
   const shown=useRef('');
+  const remoteDirRef=useRef('');
+  remoteDirRef.current=directory?.path||'';
   React.useLayoutEffect(()=>{
     if(!visible||!server||shown.current===target)return;
     shown.current=target;
@@ -98,6 +129,47 @@ export function SftpManager({owner,recoveryOpen,showRecovery,onCount,focusFiles,
     }catch(e){if(!request.signal.aborted)setError(readableError(e));}
     finally{if(listing.current===request)setLoading(false);}
   }
+  async function loadLocalDir(targetPath:string,silent=false){
+    const id=++localVersion.current;
+    setLocalLoading(true);
+    if(!silent)setLocalError('');
+    try{
+      const qs=targetPath?`?path=${encodeURIComponent(targetPath)}`:'';
+      const res=await apiFetch<LocalFsResp>(`/api/v1/local-fs/list${qs}`);
+      if(id!==localVersion.current)return;
+      setLocalMode('native');
+      setTrail([]);
+      setLocalDirPath(res.path);
+      setLocalPathInput(res.path);
+      setLocalParent(res.parent);
+      setLocalDrives(res.drives||[]);
+      setLocalQuickPlaces(res.quick_places||[]);
+      setLocalOmitted(res.omitted||0);
+      setLocal(
+        (res.entries||[]).map(e=>({
+          name:e.name,
+          path:e.path,
+          kind:e.kind,
+          size:e.size,
+          modified:e.modified??undefined,
+        })).sort(compare)
+      );
+      setLocalFilter('');
+      setLocalError('');
+    }catch(e){
+      if(id!==localVersion.current)return;
+      if(!silent){
+        setLocalError(readableError(e));
+      }
+    }finally{
+      if(id===localVersion.current)setLocalLoading(false);
+    }
+  }
+  useEffect(()=>{
+    if(!visible||localLoadedOnce.current)return;
+    localLoadedOnce.current=true;
+    void loadLocalDir('',true);
+  },[visible]);
   async function browse(stack:FileSystemDirectoryHandle[]){
     const id=++localVersion.current;
     const rows:Local[]=[];
@@ -108,7 +180,7 @@ export function SftpManager({owner,recoveryOpen,showRecovery,onCount,focusFiles,
         rows.push({name:h.name,kind:h.kind==='directory'?'dir':'file',size:null,handle:h});
         if(rows.length>=5000){notify('本机目录只显示前 5000 项');break;}
       }
-      if(id===localVersion.current){setLocal(rows.sort(compare));setTrail(stack);setLocalFilter('');}
+      if(id===localVersion.current){setLocalMode('handle');setLocal(rows.sort(compare));setTrail(stack);setLocalFilter('');setLocalError('');}
     }catch(e){notify(readableError(e));}
   }
   async function chooseDirectory(){
@@ -117,7 +189,7 @@ export function SftpManager({owner,recoveryOpen,showRecovery,onCount,focusFiles,
   }
   function addFiles(files:File[]){
     if(!files.length)return;
-    ++localVersion.current;setTrail([]);setLocalFilter('');
+    ++localVersion.current;setLocalMode('picked');setTrail([]);setLocalFilter('');setLocalError('');
     setLocal(files.map(file=>({name:file.name,size:file.size,kind:'file' as const,file})).sort(compare));
   }
   function patch(id:number,change:Partial<Task>){
@@ -219,7 +291,28 @@ export function SftpManager({owner,recoveryOpen,showRecovery,onCount,focusFiles,
     }catch(e){if((e as Error).name!=='AbortError')notify(readableError(e));}
   }
   async function pickLocal(item:Local){
+    if(localMode==='native'&&item.kind==='dir'&&item.path){
+      return loadLocalDir(item.path);
+    }
     if(item.handle?.kind==='directory')return browse([...trail,item.handle]);
+    if(localMode==='native'&&item.path&&item.kind==='file'){
+      if(!directory||loading){notify('请先在右侧连接并读取远程目录，再点击上传。');return;}
+      if(localReadingPath)return;
+      const expectedTarget=shown.current;
+      const expectedRemoteDir=directory.path;
+      setLocalReadingPath(item.path);
+      try{
+        const blob=await apiFetchBlob(`/api/v1/local-fs/read?path=${encodeURIComponent(item.path)}`);
+        if(shown.current!==expectedTarget||remoteDirRef.current!==expectedRemoteDir){
+          notify('远程目标或目录已变化，已取消本次上传，请重试。');
+          return;
+        }
+        const file=new File([blob],item.name,{lastModified:item.modified?item.modified*1000:Date.now()});
+        upload([file]);
+      }catch(e){notify(readableError(e));}
+      finally{setLocalReadingPath(null);}
+      return;
+    }
     try{
       const f=item.file||(item.handle?.kind==='file'?await item.handle.getFile():undefined);
       if(f)upload([f]);
@@ -227,19 +320,26 @@ export function SftpManager({owner,recoveryOpen,showRecovery,onCount,focusFiles,
   }
   function row(item:Local,remote:boolean,index:number){
     const dir=item.kind==='dir';
-    const disabled=!dir&&(item.kind!=='file'||(remote?item.size==null:!directory||loading));
+    const reading=!remote&&Boolean(item.path&&localReadingPath===item.path);
+    const disabled=reading||(!dir&&(item.kind!=='file'||(remote?item.size==null:!directory||loading)));
     const act=()=>{if(remote){if(dir)void read(join(directory!.path,item.name));else void download(item);}else void pickLocal(item);};
-    return <div key={item.name+':'+index} className="group flex items-center gap-2 h-[36px] border-b border-slate-100 text-xs px-3 hover:bg-blue-50/60">
+    return <div key={(item.path||item.name)+':'+index} className="group flex items-center gap-2 h-[36px] border-b border-slate-100 text-xs px-3 hover:bg-blue-50/60">
       {dir?<Folder size={16} className="shrink-0 text-blue-500" fill="#dbeafe"/>:<FileIcon size={15} className="shrink-0 text-slate-400"/>}
-      {dir?<button className="truncate text-left hover:text-blue-600 flex-1 min-w-0" onClick={act}>{item.name}</button>:<span className="truncate flex-1" title={item.name}>{item.name}</span>}
-      <span className="text-slate-400 text-[11px] tabular-nums">{dir?'文件夹':item.kind==='link'?'链接':human(item.size)}</span>
+      {dir?<button className="truncate text-left hover:text-blue-600 flex-1 min-w-0 font-medium text-slate-800" onClick={act}>{item.name}</button>:<span className="truncate flex-1 text-slate-700" title={item.path||item.name}>{item.name}</span>}
+      {!dir&&item.modified&&<span className="text-slate-400 text-[11px] tabular-nums hidden xl:inline">{shortTime(item.modified)}</span>}
+      <span className="text-slate-400 text-[11px] tabular-nums shrink-0">{dir?'文件夹':item.kind==='link'?'链接':human(item.size)}</span>
       {remote&&!dir&&item.kind==='file'&&onPreview&&server&&(
         <button className={icon} title={'只读预览 '+item.name} onClick={()=>onPreview(server,join(directory!.path,item.name))}>
           <Eye size={14}/>
         </button>
       )}
-      <button disabled={disabled} className={icon} title={(dir?'打开 ':remote?'下载 ':'上传 ')+item.name} onClick={act}>
-        {dir?<FolderOpen size={14}/>:remote?<Download size={14}/>:<Upload size={14}/>}
+      <button
+        disabled={disabled}
+        className={icon}
+        title={dir?'打开 '+item.name:remote?'下载 '+item.name:!directory?'请先在右侧连接并读取远程目录后再上传':'上传 '+item.name}
+        onClick={act}
+      >
+        {reading?<RefreshCw size={14} className="animate-spin text-blue-600"/>:dir?<FolderOpen size={14}/>:remote?<Download size={14}/>:<Upload size={14}/>}
       </button>
     </div>;
   }
@@ -275,29 +375,109 @@ export function SftpManager({owner,recoveryOpen,showRecovery,onCount,focusFiles,
     </div>
     <div className="flex-1 grid grid-cols-2 gap-3 min-h-[300px] p-4 pb-3">
       <section className="bg-white border rounded-xl min-w-0 flex flex-col overflow-hidden">
-        <div className="flex items-center gap-2 px-4 h-12 border-b shrink-0"><HardDrive size={16} className="text-slate-500"/><strong>本机</strong>
-          <button className="ml-auto kd-toggle" onClick={chooseDirectory}>打开文件夹</button>
-          <button className="kd-toggle" onClick={()=>input.current?.click()}>选择文件</button>
+        <div className="flex items-center gap-2 px-4 h-12 border-b shrink-0">
+          <HardDrive size={16} className="text-slate-500 shrink-0"/>
+          <strong className="shrink-0">本机</strong>
+          {localDrives.length>1&&(
+            <div className="flex items-center gap-1 overflow-x-auto no-scrollbar">
+              {localDrives.map(d=>{
+                const active=localMode==='native'&&localDirPath.toUpperCase().startsWith(d.toUpperCase());
+                return (
+                  <button
+                    key={d}
+                    type="button"
+                    onClick={()=>void loadLocalDir(d)}
+                    className={`px-2 py-0.5 rounded-md text-[11px] mono border transition shrink-0 ${
+                      active
+                        ?'bg-blue-50 border-blue-200 text-blue-700 font-semibold'
+                        :'bg-slate-50 border-slate-200 text-slate-600 hover:bg-slate-100'
+                    }`}
+                  >
+                    {d.replace(/\\$/,'')}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+          <div className="ml-auto flex items-center gap-1 shrink-0">
+            {localMode!=='native'&&localDirPath&&(
+              <button className="kd-toggle text-blue-600" onClick={()=>void loadLocalDir(localDirPath)}>本机目录</button>
+            )}
+            {localMode!=='native'&&!localDirPath&&(
+              <button className="kd-toggle" onClick={chooseDirectory}>打开文件夹</button>
+            )}
+            <button className="kd-toggle" onClick={()=>input.current?.click()}>选择文件</button>
+          </div>
           <input ref={input} type="file" multiple hidden onChange={e=>{addFiles(Array.from(e.target.files||[]));e.target.value='';}}/>
         </div>
-        <div className="flex gap-1.5 items-center px-3 py-2">
-          <button className={icon} title="本机上级目录" disabled={trail.length<2} onClick={()=>browse(trail.slice(0,-1))}><ArrowUp size={15}/></button>
-          <span className="truncate text-slate-500">{trail.map(t=>t.name).join('/')||'已选文件'}</span>
-          <Search className="ml-auto text-slate-400 shrink-0" size={14}/><input className={field+' max-w-[45%]'} value={localFilter} onChange={e=>setLocalFilter(e.target.value)} placeholder="筛选本机文件"/>
+
+        {localQuickPlaces.length>0&&(
+          <div className="flex items-center gap-1.5 px-3 py-1.5 bg-slate-50/70 border-b overflow-x-auto no-scrollbar shrink-0">
+            {localQuickPlaces.map(qp=>{
+              const active=localMode==='native'&&localDirPath.toLowerCase()===qp.path.toLowerCase();
+              return (
+                <button
+                  key={qp.name}
+                  type="button"
+                  onClick={()=>void loadLocalDir(qp.path)}
+                  className={`px-2 py-0.5 rounded-md text-[11px] transition shrink-0 ${
+                    active
+                      ?'bg-[#0F1E30] text-white font-medium'
+                      :'text-slate-600 hover:bg-white hover:text-slate-900 border border-transparent hover:border-slate-200'
+                  }`}
+                >
+                  {qp.name}
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        {localMode==='native'?(
+          <form className="flex items-center px-3 gap-1.5 py-2 border-b shrink-0" onSubmit={e=>{e.preventDefault();void loadLocalDir(localPathInput);}}>
+            <button type="button" className={icon} title="本机上级目录" disabled={!localParent||localLoading} onClick={()=>localParent&&void loadLocalDir(localParent)}><ArrowUp size={15}/></button>
+            <input aria-label="本机目录" disabled={localLoading} className={field+' mono'} value={localPathInput} onChange={e=>{setLocalPathInput(e.target.value);if(localError)setLocalError('');}} placeholder="输入本机路径，按 Enter 打开"/>
+            <button type="submit" className={icon} title="刷新本机目录" disabled={localLoading}><RefreshCw size={15} className={localLoading?'animate-spin':''}/></button>
+          </form>
+        ):(
+          <div className="flex gap-1.5 items-center px-3 py-2 border-b shrink-0">
+            <button className={icon} title="本机上级目录" disabled={trail.length<2} onClick={()=>browse(trail.slice(0,-1))}><ArrowUp size={15}/></button>
+            <span className="truncate text-slate-500">{trail.map(t=>t.name).join('/')||'已选文件'}</span>
+            <Search className="ml-auto text-slate-400 shrink-0" size={14}/><input className={field+' max-w-[45%]'} value={localFilter} onChange={e=>setLocalFilter(e.target.value)} placeholder="筛选本机文件"/>
+          </div>
+        )}
+
+        {localError&&<p role="alert" className="bg-red-50 text-red-700 px-3 py-2 border-b text-xs break-all">{localError}</p>}
+
+        <div className="flex-1 min-h-0 overflow-hidden">
+          {localLoading&&!localRows.length?(
+            <div className="h-full grid place-content-center text-center text-slate-400 gap-2">
+              <RefreshCw size={24} className="mx-auto animate-spin text-blue-400"/>
+              <span>正在读取本机目录…</span>
+            </div>
+          ):!localRows.length?(
+            <div className="h-full grid place-content-center text-center text-slate-400 gap-2">
+              <FolderOpen size={32} className="mx-auto text-slate-300"/>
+              {localFilter?'无匹配项':localMode==='native'?'当前文件夹为空':'选择本机文件，或拖入右侧上传'}
+            </div>
+          ):<FileRows key={(localMode==='native'?localDirPath:trail.map(x=>x.name).join('/'))+localFilter} items={localRows} remote={false} row={row}/>}
         </div>
-        <div className="flex-1 overflow-auto border-t">
-          {!localRows.length?<div className="h-full grid place-content-center text-center text-slate-400 gap-2">
-            <FolderOpen size={32} className="mx-auto text-slate-300"/>
-            {localFilter?'无匹配项':'选择本机文件，或拖入右侧上传'}
-          </div>:<FileRows key={trail.map(x=>x.name).join('/')+localFilter} items={localRows} remote={false} row={row}/>}
-        </div>
-        <div className="flex items-center px-4 py-2 border-t text-slate-500">{localRows.length} 项
-          {!trail.length&&localRows.length>0&&<button className="ml-auto text-blue-600 disabled:text-slate-400" disabled={!directory||loading} onClick={()=>upload(localRows.map(e=>e.file!))}>上传当前列表 →</button>}
+
+        <div className="flex items-center px-3 py-1.5 gap-2 border-t text-slate-500 shrink-0">
+          <span className="truncate" title={localDirPath}>
+            {localMode==='native'?`${localDirPath} · ${localRows.length} 项${localOmitted?` · 已略过 ${localOmitted} 项`:''}`:`${localRows.length} 项`}
+          </span>
+          {localMode==='picked'&&localRows.length>0&&(
+            <button className="ml-auto text-blue-600 disabled:text-slate-400 shrink-0" disabled={!directory||loading} onClick={()=>upload(localRows.map(e=>e.file!))}>上传当前列表 →</button>
+          )}
+          {localMode==='native'&&(
+            <input className={field+' ml-auto max-w-[42%]'} value={localFilter} onChange={e=>setLocalFilter(e.target.value)} placeholder="筛选本机文件"/>
+          )}
         </div>
       </section>
       <section className={'bg-white border rounded-xl min-w-0 flex flex-col overflow-hidden '+(dragging?'ring-2 ring-blue-500':'')}
         onDragOver={e=>{e.preventDefault();setDragging(true);}} onDragLeave={()=>setDragging(false)}
-        onDrop={e=>{e.preventDefault();setDragging(false);const files=Array.from(e.dataTransfer.files);addFiles(files);upload(files);}}>
+        onDrop={e=>{e.preventDefault();setDragging(false);const files=Array.from(e.dataTransfer.files);if(localMode!=='native')addFiles(files);upload(files);}}>
         <div className="flex items-center gap-2 px-4 h-12 shrink-0 border-b">
           <Server size={16} className="text-blue-600 shrink-0"/><strong className="truncate">{server.name}</strong>
           <span className="mono text-slate-500 truncate">{endpoint(server)}</span>

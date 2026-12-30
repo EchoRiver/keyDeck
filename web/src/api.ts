@@ -172,11 +172,32 @@ export async function apiFetch<T = any>(
     credentials: base ? 'omit' : 'same-origin',
   });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
+    if (!res.ok) {
     if (res.status === 401 && !path.startsWith('/api/v1/auth/')) {
       window.dispatchEvent(new Event('kd-session-expired'));
     }
     throw new Error(data.error || `请求失败 (${res.status})`);
   }
   return data as T;
+}
+
+export async function apiFetchBlob(path: string): Promise<Blob> {
+  const base = await resolveApiBase();
+  const headers = new Headers();
+  const authToken = getStoredToken();
+  if (authToken) {
+    headers.set('Authorization', `Bearer ${authToken}`);
+  }
+  const res = await fetch(`${base}${path}`, {
+    headers,
+    credentials: base ? 'omit' : 'same-origin',
+  });
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 401) {
+      window.dispatchEvent(new Event('kd-session-expired'));
+    }
+    throw new Error(data.error || `读取文件失败 (${res.status})`);
+  }
+  return res.blob();
 }

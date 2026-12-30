@@ -75,6 +75,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/local-keys", get(list_local_keys).delete(delete_local_key))
         .route("/api/v1/local-keys/generate", post(generate_local_key))
         .route("/api/v1/local-keys/import", post(import_local_key))
+        // Local filesystem read-only browser (for SFTP left pane)
+        .route("/api/v1/local-fs/list", get(local_fs_list))
+        .route("/api/v1/local-fs/read", get(local_fs_read))
         // Files
         .route("/api/v1/files/roots", get(file_roots))
         .route("/api/v1/files/tree", get(file_tree))
@@ -1023,6 +1026,264 @@ async fn delete_local_key(
     let conn = state.db.lock().map_err(|_| err_resp(StatusCode::INTERNAL_SERVER_ERROR, "db error"))?;
     audit::record(&conn, Some(user.id), "127.0.0.1", "local_key.delete", &safe_name, "success", json!({ "moved_to_trash": moved }));
     Ok(Json(json!({ "ok": true, "moved_to_trash": moved })))
+}
+
+// ---------------------------------------------------------------------------
+// Local Filesystem Explorer (Read-Only, for SFTP Dual-Pane File Manager)
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct LocalFsQuery {
+    #[serde(default)]
+    path: String,
+}
+
+fn user_home_dir() -> std::path::PathBuf {
+    if let Ok(p) = std::env::var("USERPROFILE") {
+        let pb = std::path::PathBuf::from(p);
+        if pb.is_dir() {
+            return pb;
+        }
+    }
+    if let Ok(p) = std::env::var("HOME") {
+        let pb = std::path::PathBuf::from(p);
+        if pb.is_dir() {
+            return pb;
+        }
+    }
+    if cfg!(windows) {
+        std::path::PathBuf::from("C:\\")
+    } else {
+        std::path::PathBuf::from("/")
+    }
+}
+
+fn normalize_local_fs_path(raw: &str) -> Result<std::path::PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(user_home_dir());
+    }
+    if trimmed.starts_with("\\\\") || trimmed.starts_with("//") {
+        return Err("不支持网络 UNC 路径，请输入本机磁盘目录".into());
+    }
+    if trimmed == "~" {
+        return Ok(user_home_dir());
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\")) {
+        return Ok(user_home_dir().join(rest));
+    }
+    #[cfg(windows)]
+    {
+        let bytes = trimmed.as_bytes();
+        if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return Ok(std::path::PathBuf::from(format!("{}:\\", (bytes[0] as char).to_ascii_uppercase())));
+        }
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes.get(2).copied() != Some(b'\\') && bytes.get(2).copied() != Some(b'/') {
+            return Err("请输入完整的绝对路径（例如 C:\\Users）".into());
+        }
+    }
+    let pb = std::path::PathBuf::from(trimmed);
+    if !pb.is_absolute() {
+        return Err("请输入完整的本机绝对路径".into());
+    }
+    Ok(pb)
+}
+
+fn canonicalize_local_path(p: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    let resolved = match std::fs::canonicalize(p) {
+        Ok(c) => c,
+        Err(_) => p.to_path_buf(),
+    };
+    let s = resolved.to_string_lossy();
+    #[cfg(windows)]
+    {
+        if s.starts_with(r"\\?\UNC\") || s.starts_with(r"\\?\unc\") {
+            return Err("不支持指向网络共享的符号链接".into());
+        }
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            return Ok(std::path::PathBuf::from(stripped));
+        }
+    }
+    if s.starts_with("\\\\") || s.starts_with("//") {
+        return Err("不支持网络 UNC 路径".into());
+    }
+    Ok(resolved)
+}
+
+fn list_local_drives() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        (b'C'..=b'Z')
+            .filter_map(|c| {
+                let d = format!("{}:\\", c as char);
+                std::path::Path::new(&d).exists().then_some(d)
+            })
+            .collect()
+    }
+    #[cfg(not(windows))]
+    {
+        vec!["/".to_string()]
+    }
+}
+
+fn list_quick_places(home: &std::path::Path) -> Vec<serde_json::Value> {
+    let candidates = [
+        ("主目录", home.to_path_buf()),
+        ("桌面", home.join("Desktop")),
+        ("下载", home.join("Downloads")),
+        ("文档", home.join("Documents")),
+    ];
+    candidates
+        .into_iter()
+        .filter(|(_, p)| p.is_dir())
+        .map(|(name, p)| json!({ "name": name, "path": p.to_string_lossy() }))
+        .collect()
+}
+
+async fn local_fs_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<LocalFsQuery>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let _user = require_user(&state, &headers)?;
+    let target = normalize_local_fs_path(&q.path)
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
+
+    let result = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, (StatusCode, String)> {
+        if !target.exists() {
+            return Err((StatusCode::NOT_FOUND, format!("目录不存在：{}", target.display())));
+        }
+        let target = canonicalize_local_path(&target).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        if !target.is_dir() {
+            return Err((StatusCode::BAD_REQUEST, "目标路径不是文件夹".into()));
+        }
+        let read = std::fs::read_dir(&target).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                (StatusCode::FORBIDDEN, "无权访问该目录".into())
+            } else {
+                (StatusCode::INTERNAL_SERVER_ERROR, format!("读取目录失败：{e}"))
+            }
+        })?;
+
+        const MAX_ENTRIES: usize = 5000;
+        let mut entries: Vec<serde_json::Value> = Vec::new();
+        let mut omitted: usize = 0;
+
+        for item in read.flatten() {
+            if entries.len() >= MAX_ENTRIES {
+                omitted += 1;
+                continue;
+            }
+            let name = item.file_name().to_string_lossy().to_string();
+            let item_path = item.path();
+            let meta = item.metadata().or_else(|_| std::fs::symlink_metadata(&item_path)).ok();
+            let ft = item.file_type().ok();
+            let is_dir = meta.as_ref().map(|m| m.is_dir()).or_else(|| ft.map(|t| t.is_dir())).unwrap_or(false);
+            let is_file = meta.as_ref().map(|m| m.is_file()).or_else(|| ft.map(|t| t.is_file())).unwrap_or(false);
+            let is_link = ft.map(|t| t.is_symlink()).unwrap_or(false);
+            let kind = if is_dir {
+                "dir"
+            } else if is_file {
+                "file"
+            } else if is_link {
+                "link"
+            } else {
+                "other"
+            };
+            let size = if is_file { meta.as_ref().map(|m| m.len()) } else { None };
+            let modified = meta
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64);
+
+            entries.push(json!({
+                "name": name,
+                "path": item_path.to_string_lossy(),
+                "kind": kind,
+                "size": size,
+                "modified": modified,
+            }));
+        }
+
+        entries.sort_by(|a, b| {
+            let ad = a["kind"] == "dir";
+            let bd = b["kind"] == "dir";
+            bd.cmp(&ad).then_with(|| {
+                let an = a["name"].as_str().unwrap_or("").to_lowercase();
+                let bn = b["name"].as_str().unwrap_or("").to_lowercase();
+                an.cmp(&bn)
+            })
+        });
+
+        let cur_str = target.to_string_lossy().to_string();
+        let parent_str = target
+            .parent()
+            .map(|p| p.to_string_lossy().to_string())
+            .filter(|p| !p.is_empty() && p != &cur_str);
+        let home = user_home_dir();
+
+        Ok(json!({
+            "path": cur_str,
+            "parent": parent_str,
+            "drives": list_local_drives(),
+            "quick_places": list_quick_places(&home),
+            "entries": entries,
+            "omitted": omitted,
+        }))
+    })
+    .await
+    .map_err(|_| err_resp(StatusCode::INTERNAL_SERVER_ERROR, "读取本机目录任务中断"))?
+    .map_err(|(code, msg)| err_resp(code, msg))?;
+
+    Ok(Json(result))
+}
+
+async fn local_fs_read(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<LocalFsQuery>,
+) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
+    let _user = require_user(&state, &headers)?;
+    if q.path.trim().is_empty() {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "请提供本机文件路径"));
+    }
+    let target = normalize_local_fs_path(&q.path)
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
+
+    const MAX_LOCAL_READ: u64 = 200 * 1024 * 1024;
+    let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, (StatusCode, String)> {
+        let target = canonicalize_local_path(&target).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        let meta = std::fs::metadata(&target).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                (StatusCode::NOT_FOUND, "本机文件不存在".into())
+            } else if e.kind() == std::io::ErrorKind::PermissionDenied {
+                (StatusCode::FORBIDDEN, "无权读取该文件".into())
+            } else {
+                (StatusCode::INTERNAL_SERVER_ERROR, format!("无法读取文件信息：{e}"))
+            }
+        })?;
+        if !meta.is_file() {
+            return Err((StatusCode::BAD_REQUEST, "目标路径不是普通文件".into()));
+        }
+        if meta.len() > MAX_LOCAL_READ {
+            return Err((
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "文件超过 200 MB，请点击「选择文件」或直接拖入右侧上传大文件".into(),
+            ));
+        }
+        std::fs::read(&target).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("读取文件失败：{e}")))
+    })
+    .await
+    .map_err(|_| err_resp(StatusCode::INTERNAL_SERVER_ERROR, "读取本机文件任务中断"))?
+    .map_err(|(code, msg)| err_resp(code, msg))?;
+
+    let mut resp = Response::new(axum::body::Body::from(bytes));
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    Ok(resp)
 }
 
 // ---------------------------------------------------------------------------

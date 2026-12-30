@@ -315,3 +315,24 @@ fn rewrite_authorized_keys_line_preserves_options_and_fingerprint() {
     let updated_content = std::fs::read_to_string(&ak).unwrap();
     assert_eq!(updated_content, format!("# header\n{rewritten}\n{other}\n"));
 }
+
+#[test]
+fn normalize_local_fs_path_blocks_unc_and_expands_drives() {
+    assert!(normalize_local_fs_path(r"\\evil.host\share").is_err());
+    assert!(normalize_local_fs_path("//evil.host/share").is_err());
+    assert!(normalize_local_fs_path("relative/path").is_err());
+    assert!(normalize_local_fs_path("").unwrap().is_dir());
+    assert!(normalize_local_fs_path("~").unwrap().is_dir());
+    #[cfg(windows)]
+    {
+        assert!(normalize_local_fs_path("C:relative").is_err());
+        assert_eq!(
+            normalize_local_fs_path("d:").unwrap(),
+            std::path::PathBuf::from("D:\\")
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let clean = canonicalize_local_path(&dir.path().join(".")).unwrap();
+        assert!(!clean.to_string_lossy().starts_with(r"\\?\"));
+        assert!(clean.is_dir());
+    }
+}
