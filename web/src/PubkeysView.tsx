@@ -71,7 +71,7 @@ type DrawerMode = 'closed' | 'detail' | 'deploy';
 
 function shortAlgoLabel(algo?: string): string {
   const a = (algo || '').toLowerCase();
-  if (a.includes('ed25519')) return 'ED25519';
+  if (a.includes('ed25519')) return 'Ed25519';
   if (a.includes('rsa')) return 'RSA';
   if (a.includes('ecdsa')) return 'ECDSA';
   return algo ? algo.toUpperCase() : 'SSH';
@@ -250,6 +250,20 @@ export const PubkeysView: React.FC<PubkeysViewProps> = ({
   );
   const selectedManagedDeploy = availableKeys.find((k) => k.id === deployManagedKeyId);
   const selectedLocalDeploy = localPubKeys.find((k) => k.name === deployLocalKeyName);
+  const authorizedFpSet = useMemo(
+    () =>
+      new Set(
+        remoteKeysData?.live
+          ? authorizedKeys.map((ak: any) => ak.fingerprint).filter(Boolean)
+          : [],
+      ),
+    [remoteKeysData?.live, authorizedKeys],
+  );
+  const selectedDeployAlreadyAuthorized = Boolean(
+    remoteKeysData?.live &&
+      ((deploySource === 'managed' && selectedManagedDeploy?.fingerprint && authorizedFpSet.has(selectedManagedDeploy.fingerprint)) ||
+        (deploySource === 'local' && selectedLocalDeploy?.fingerprint && authorizedFpSet.has(selectedLocalDeploy.fingerprint))),
+  );
   const manualTrimmed = deployManualPub.trim();
   const manualTokens = manualTrimmed ? manualTrimmed.split(/\s+/) : [];
   const manualNeedsComment = deploySource === 'manual' && manualTokens.length === 2;
@@ -1134,14 +1148,18 @@ export const PubkeysView: React.FC<PubkeysViewProps> = ({
                           className="w-full px-3 py-2 rounded-lg border border-slate-200 bg-white outline-none focus:border-[#1A85FF]"
                         >
                           <option value="">请选择要推送的托管密钥…</option>
-                          {availableKeys.map((k) => (
-                            <option key={k.id} value={k.id}>
-                              {k.name} ·{' '}
-                              {k.is_temporary
-                                ? `临时${k.expires_at ? `（到期 ${k.expires_at.slice(0, 16).replace('T', ' ')}）` : ''}`
-                                : '永久'}
-                            </option>
-                          ))}
+                          {availableKeys.map((k) => {
+                            const already = Boolean(k.fingerprint && authorizedFpSet.has(k.fingerprint));
+                            return (
+                              <option key={k.id} value={k.id}>
+                                {k.name} ·{' '}
+                                {k.is_temporary
+                                  ? `临时${k.expires_at ? `（到期 ${k.expires_at.slice(0, 16).replace('T', ' ')}）` : ''}`
+                                  : '永久'}
+                                {already ? '（当前服务器已授权）' : ''}
+                              </option>
+                            );
+                          })}
                         </select>
                       </div>
                     ) : (
@@ -1163,11 +1181,14 @@ export const PubkeysView: React.FC<PubkeysViewProps> = ({
                           className="w-full mono px-3 py-2 rounded-lg border border-slate-200 bg-white outline-none focus:border-[#1A85FF]"
                         >
                           <option value="">请选择本机公钥 (.pub)…</option>
-                          {localPubKeys.map((lk) => (
-                            <option key={lk.name} value={lk.name}>
-                              {lk.name}.pub
-                            </option>
-                          ))}
+                          {localPubKeys.map((lk) => {
+                            const already = Boolean(lk.fingerprint && authorizedFpSet.has(lk.fingerprint));
+                            return (
+                              <option key={lk.name} value={lk.name}>
+                                {lk.name}.pub{already ? '（当前服务器已授权）' : ''}
+                              </option>
+                            );
+                          })}
                         </select>
                       </div>
                     ) : (
@@ -1214,6 +1235,12 @@ export const PubkeysView: React.FC<PubkeysViewProps> = ({
                       <p className="text-[11px] text-slate-400 leading-5">
                         只接受带注释的 <span className="mono">ssh-ed25519 / ssh-rsa / ecdsa-*</span> 公钥，误贴私钥会自动拦截。
                       </p>
+                    </div>
+                  )}
+
+                  {selectedDeployAlreadyAuthorized && (
+                    <div className="rounded-lg bg-blue-50 border border-blue-200 px-3 py-2 text-[11px] text-[#0B5ED7] leading-5">
+                      该密钥已在当前服务器的 <span className="mono">authorized_keys</span> 中（已授权），重复推送会自动跳过不写入重复行。
                     </div>
                   )}
 

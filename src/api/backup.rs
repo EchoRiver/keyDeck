@@ -9,6 +9,8 @@ pub(super) struct BackupExportReq {
 pub(super) struct BackupImportReq {
     passphrase: String,
     bundle: String,
+    #[serde(default)]
+    preview: bool,
 }
 
 #[derive(Deserialize)]
@@ -112,7 +114,7 @@ pub(super) async fn export_backup(
     })))
 }
 
-fn restore(conn: &mut Connection, backup: BackupConfig) -> ApiResult<serde_json::Value> {
+fn restore(conn: &mut Connection, backup: BackupConfig, commit: bool) -> ApiResult<serde_json::Value> {
     if !matches!(backup.version, 1 | 2) {
         return Err(err_resp(
             StatusCode::BAD_REQUEST,
@@ -171,9 +173,12 @@ fn restore(conn: &mut Connection, backup: BackupConfig) -> ApiResult<serde_json:
             params![uuid::Uuid::new_v4().to_string(), sn.name, sn.category, sn.command, sn.risk_level, sn.description, now],
         ).map_err(db_error)?;
     }
-    tx.commit().map_err(db_error)?;
+    if commit {
+        tx.commit().map_err(db_error)?;
+    }
     Ok(json!({
         "ok": true,
+        "preview": !commit,
         "imported_servers": imported_servers,
         "skipped_servers": backup.servers.len() - imported_servers,
         "missing_credentials": missing_credentials,
@@ -188,6 +193,7 @@ pub(super) async fn import_backup(
     Json(req): Json<BackupImportReq>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let user = require_user(&state, &headers)?;
+    let preview = req.preview;
     let decrypted =
         tokio::task::spawn_blocking(move || decrypt_with_passphrase(&req.bundle, &req.passphrase))
             .await
@@ -199,16 +205,18 @@ pub(super) async fn import_backup(
         .db
         .lock()
         .map_err(|_| err_resp(StatusCode::INTERNAL_SERVER_ERROR, "本地数据库暂时不可用"))?;
-    let report = restore(&mut conn, backup)?;
-    audit::record(
-        &conn,
-        Some(user.id),
-        "127.0.0.1",
-        "backup.import",
-        "vault",
-        "success",
-        report.clone(),
-    );
+    let report = restore(&mut conn, backup, !preview)?;
+    if !preview {
+        audit::record(
+            &conn,
+            Some(user.id),
+            "127.0.0.1",
+            "backup.import",
+            "vault",
+            "success",
+            report.clone(),
+        );
+    }
     Ok(Json(report))
 }
 
@@ -224,9 +232,16 @@ mod tests {
             "key_id":"absent", "proxy_jump":"bastion", "default_dir":"/srv/www", "is_pinned":true
         });
         let bad = json!({"version": 1, "servers":[host, {"name":"bad","host":"test","username":"dev","port":0}]});
-        assert!(restore(&mut conn, serde_json::from_value(bad).unwrap()).is_err());
+        assert!(restore(&mut conn, serde_json::from_value(bad).unwrap(), true).is_err());
         let v1 = json!({"version":1, "servers":[host,host], "keys_meta":[]});
-        let report = restore(&mut conn, serde_json::from_value(v1).unwrap()).unwrap();
+        // Preview must compute exact counts without persisting rows
+        let dry = restore(&mut conn, serde_json::from_value(v1.clone()).unwrap(), false).unwrap();
+        assert_eq!(dry["preview"], true);
+        assert_eq!(dry["imported_servers"], 1);
+        assert_eq!(dry["skipped_servers"], 1);
+        let count_after_preview: i64 = conn.query_row("SELECT COUNT(*) FROM servers", [], |r| r.get(0)).unwrap();
+        assert_eq!(count_after_preview, 0);
+        let report = restore(&mut conn, serde_json::from_value(v1).unwrap(), true).unwrap();
         assert_eq!(report["imported_servers"], 1);
         assert_eq!(report["skipped_servers"], 1);
         assert_eq!(report["missing_credentials"], 1);
@@ -242,13 +257,13 @@ mod tests {
         }
         let mut dest = crate::db::init_db(":memory:", "isolated-test").unwrap();
         dest.execute("DELETE FROM snippets", []).unwrap();
-        let report = restore(&mut dest, serde_json::from_value(v2.clone()).unwrap()).unwrap();
+        let report = restore(&mut dest, serde_json::from_value(v2.clone()).unwrap(), true).unwrap();
         assert_eq!(report["imported_servers"], 1);
         assert_eq!(
             report["imported_snippets"],
             v2["snippets"].as_array().unwrap().len()
         );
-        let again = restore(&mut dest, serde_json::from_value(v2).unwrap()).unwrap();
+        let again = restore(&mut dest, serde_json::from_value(v2).unwrap(), true).unwrap();
         assert_eq!(again["imported_servers"], 0);
         assert_eq!(again["imported_snippets"], 0);
     }

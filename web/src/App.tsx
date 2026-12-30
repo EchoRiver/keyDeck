@@ -32,6 +32,7 @@ import {
   Minus,
   ChevronDown,
   Square,
+  Save,
 } from 'lucide-react';
 import { Network, PanelsTopLeft } from 'lucide-react';
 import UpdateNotice from './UpdateNotice';
@@ -45,7 +46,8 @@ import { HostIdentity } from './HostIdentity';
 import { Hosts, SessionPicker, endpoint, matchesHost, parseTarget, environment, type Target } from './Hosts';
 import { Workspaces } from './Workspaces';
 import { KeychainView } from './KeychainView';
-import type { SessionLayout } from './terminalModel';
+import { savedLayouts, type SessionLayout, type WorkspacePreset } from './terminalModel';
+import { readLocal, saveLocal, readableError } from './serviceChannel';
 import { SplitTerminal } from './SplitTerminal';
 import { ServerPicker } from './ServerPicker';
 import {
@@ -157,6 +159,34 @@ const AUDIT_ACTION_LABELS: Record<string, string> = {
 
 function auditActionLabel(action: string): string {
   return AUDIT_ACTION_LABELS[action] || action;
+}
+
+function formatAuditDetail(raw?: string | null): string {
+  const s = (raw || '').trim();
+  if (!s || s === '{}') return '';
+  try {
+    const obj = JSON.parse(s);
+    if (!obj || typeof obj !== 'object') return String(obj);
+    const parts: string[] = [];
+    if (obj.error) parts.push(`原因：${obj.error}`);
+    else if (obj.reason) parts.push(`原因：${obj.reason}`);
+    if (obj.message && !obj.error) parts.push(String(obj.message));
+    if (obj.new_comment) parts.push(`备注：${obj.new_comment}`);
+    if (obj.source) parts.push(`来源：${obj.source}`);
+    if (obj.snippet) parts.push(`命令：${obj.snippet}`);
+    if (obj.path) parts.push(`路径：${obj.path}`);
+    if (typeof obj.imported_servers === 'number') {
+      parts.push(`导入主机 ${obj.imported_servers} 台 / 跳过 ${obj.skipped_servers ?? 0} 台`);
+    }
+    if (typeof obj.servers === 'number' && obj.imported_servers === undefined) {
+      parts.push(`主机 ${obj.servers} 台 · 命令 ${obj.snippets ?? 0} 条`);
+    }
+    if (typeof obj.duration_ms === 'number') parts.push(`${obj.duration_ms} ms`);
+    if (obj.fingerprint && parts.length < 2) parts.push(String(obj.fingerprint).slice(0, 24) + '…');
+    return parts.join(' · ');
+  } catch {
+    return s.length > 90 ? s.slice(0, 90) + '…' : s;
+  }
 }
 
 function formatAuditDateParts(iso: string): { date: string; time: string } {
@@ -372,7 +402,12 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
   }
   const [exportedFilename, setExportedFilename] = useState('keydeck-backup.kdbak');
   const [revealedSecret, setRevealedSecret] = useState<{ name: string; secret: string } | null>(null);
-  const [copyAiModal, setCopyAiModal] = useState<{ key: KeyItem; serverId: string; busy: boolean } | null>(null);
+  const [copyAiModal, setCopyAiModal] = useState<{
+    key: KeyItem;
+    serverId: string;
+    busy: boolean;
+    confirmLongTerm: boolean;
+  } | null>(null);
 
   async function handleConfirmCopyForAi() {
     if (!copyAiModal || copyAiModal.busy) return;
@@ -513,9 +548,18 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
   // Backup
   const [restoreReport,setRestoreReport] = useState('');
   const [backupPass, setBackupPass] = useState('');
+  const [backupPassConfirm, setBackupPassConfirm] = useState('');
+  const [lastBackupInfo, setLastBackupInfo] = useState<{ filename: string; at: string } | null>(() => {
+    try {
+      const raw = localStorage.getItem('kd_last_backup_v1');
+      return raw ? JSON.parse(raw) : null;
+    } catch { return null; }
+  });
   const [exportedBundle, setExportedBundle] = useState('');
   const [importBundle, setImportBundle] = useState('');
   const [importPass, setImportPass] = useState('');
+  const [importPreviewBusy, setImportPreviewBusy] = useState(false);
+  const [saveLayoutModal, setSaveLayoutModal] = useState<{ name: string } | null>(null);
 
   const notify = useCallback((msg: string) => {
     setToast(msg);
@@ -1174,6 +1218,17 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
           </button>
         </div>
         <div className="flex items-center gap-1 shrink-0 mr-2">
+          {(activeTabObj?.kind === 'terminal' || activeTabObj?.kind === 'local-terminal') &&
+            openTabs.some((t) => t.snapshot) && (
+              <button
+                type="button"
+                onClick={() => setSaveLayoutModal({ name: '' })}
+                title="将当前终端标签与分屏布局保存到 Workspaces"
+                className="hidden sm:inline-flex items-center gap-1 px-2 h-6 rounded bg-[#1D2333] border border-slate-700/70 text-[11px] text-slate-300 hover:text-white hover:border-slate-500 shrink-0"
+              >
+                <Save className="w-3 h-3" /> 保存布局
+              </button>
+            )}
           <button
             type="button"
             onClick={() => {
@@ -2041,11 +2096,33 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
                 );
               })()}
 
-              {activeTopTab !== 'pubkeys' && activeTopTab !== 'sftp' && hostSubTab === 'policy' && (
+              {activeTopTab !== 'pubkeys' && activeTopTab !== 'sftp' && hostSubTab === 'policy' && (() => {
+                const authModeText =
+                  sshPolicy.auth_mode === 'key_only'
+                    ? '仅密钥登录'
+                    : sshPolicy.auth_mode === 'password_only'
+                      ? '仅密码登录'
+                      : '密钥 + 密码';
+                const authOk = sshPolicy.auth_mode === 'key_only';
+                const rootText =
+                  sshPolicy.permit_root_login === 'no'
+                    ? '禁止 Root 登录 (no)'
+                    : sshPolicy.permit_root_login === 'prohibit-password'
+                      ? 'Root 仅密钥 (prohibit-password)'
+                      : '允许 Root 密码登录 (yes)';
+                const rootOk = sshPolicy.permit_root_login !== 'yes';
+                const portOk = sshPolicy.port !== 22;
+                const hardenCmd = `# 1. 备份配置\nsudo cp /etc/ssh/sshd_config /etc/ssh/sshd_config.bak\n# 2. 按需编辑（推荐 PasswordAuthentication no + PermitRootLogin prohibit-password）\nsudo nano /etc/ssh/sshd_config\n# 3. 校验语法无误后再重载（请保持当前终端不要关闭）\nsudo sshd -t && sudo systemctl reload sshd`;
+                return (
                 <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
-                  <div className="lg:col-span-7 bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+                  <div className="lg:col-span-7 bg-white border border-slate-200 rounded-xl p-5 space-y-4 text-xs">
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="text-xs font-medium text-slate-500">SSHD 登录策略</div>
+                      <div className="flex items-center gap-2">
+                        <span className="text-sm font-semibold text-slate-900">SSHD 安全基线核对</span>
+                        <span className="px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 text-[11px] font-medium">
+                          只读核对 · 不修改服务器
+                        </span>
+                      </div>
                       <button
                         type="button"
                         disabled={liveSshdLoading}
@@ -2054,7 +2131,7 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
                           try {
                             const r = await apiFetch<{ policy: SshPolicy; raw_config?: string; message?: string }>(`/api/v1/servers/${activeHost.id}/ssh-config?live=1`);
                             if (!stillCurrent()) return;
-                          setSshPolicy(r.policy);
+                            setSshPolicy(r.policy);
                             setLiveSshdRaw(r.raw_config || '');
                             notify(r.message || '已读取服务器配置');
                           } catch (e: any) {
@@ -2063,71 +2140,79 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
                             setLiveSshdLoading(false);
                           }
                         }}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-medium disabled:opacity-50"
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#1A85FF] hover:bg-[#1474E6] text-white text-xs font-medium disabled:opacity-50"
                       >
                         <RefreshCw className={`w-3.5 h-3.5 ${liveSshdLoading ? 'animate-spin' : ''}`} />
-                        {liveSshdLoading ? '读取中...' : '读取服务器配置'}
+                        {liveSshdLoading ? '读取中…' : '读取服务器实时配置'}
                       </button>
                     </div>
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                      {[['key_only', '仅密钥登录'], ['both', '密钥 + 密码'], ['password_only', '仅密码登录']].map(([m, label]) => (
-                        <button
-                          key={m}
-                          onClick={() => setSshPolicy((p) => ({ ...p, auth_mode: m }))}
-                          className={`p-3 rounded-xl border text-sm font-medium transition ${
-                            sshPolicy.auth_mode === m ? 'border-[#1A85FF] bg-[#E8F2FF] text-[#0B5ED7]' : 'border-slate-200 bg-slate-50'
-                          }`}
-                        >
-                          {label}
-                        </button>
-                      ))}
+
+                    <p className="text-slate-500 leading-5">
+                      为防止误改 <span className="mono">sshd_config</span> 导致失联，本页为<strong>只读体检视图</strong>。点击右上角可读取服务器当前实际生效参数并与安全基线对比。
+                    </p>
+
+                    <div className="border border-slate-200/90 rounded-xl divide-y divide-slate-100 overflow-hidden">
+                      <div className="px-4 py-3 flex items-center justify-between gap-3 bg-slate-50/70 text-[11px] font-medium text-slate-500">
+                        <span>检查项</span>
+                        <span>当前状态 / 推荐基线</span>
+                      </div>
+                      <div className="px-4 py-3 flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <div className="font-medium text-slate-800">登录认证方式</div>
+                          <div className="text-[11px] text-slate-400 mt-0.5">推荐基线：仅密钥登录（关闭密码暴力破解面）</div>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <span className="font-medium text-slate-800">{authModeText}</span>
+                          <span className={`px-2 py-0.5 rounded-md text-[11px] font-medium ${authOk ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-700'}`}>
+                            {authOk ? '符合基线' : '建议加固'}
+                          </span>
+                        </div>
+                      </div>
+                      <div className="px-4 py-3 flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <div className="font-medium text-slate-800">Root 登录策略</div>
+                          <div className="text-[11px] text-slate-400 mt-0.5">推荐基线：禁止 Root 或仅允许密钥登录</div>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <span className="font-medium text-slate-800">{rootText}</span>
+                          <span className={`px-2 py-0.5 rounded-md text-[11px] font-medium ${rootOk ? 'bg-emerald-50 text-emerald-700' : 'bg-red-50 text-red-700'}`}>
+                            {rootOk ? '符合基线' : '风险较高'}
+                          </span>
+                        </div>
+                      </div>
+                      <div className="px-4 py-3 flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <div className="font-medium text-slate-800">SSH 监听端口</div>
+                          <div className="text-[11px] text-slate-400 mt-0.5">使用非默认 22 端口可显著减少公网扫描日志</div>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <span className="mono font-medium text-slate-800">{sshPolicy.port}</span>
+                          <span className={`px-2 py-0.5 rounded-md text-[11px] font-medium ${portOk ? 'bg-emerald-50 text-emerald-700' : 'bg-slate-100 text-slate-600'}`}>
+                            {portOk ? '非默认端口' : '默认 22'}
+                          </span>
+                        </div>
+                      </div>
                     </div>
-                    <div className="grid grid-cols-2 gap-3 text-xs">
-                      <select value={sshPolicy.permit_root_login} onChange={(e) => setSshPolicy((p) => ({ ...p, permit_root_login: e.target.value }))} className="px-3 py-2 rounded-lg border border-slate-200 bg-white">
-                        <option value="prohibit-password">Root 仅密钥 (prohibit-password)</option>
-                        <option value="no">禁止 Root (no)</option>
-                        <option value="yes">允许 Root (yes)</option>
-                      </select>
-                      <input type="number" value={sshPolicy.port} onChange={(e) => setSshPolicy((p) => ({ ...p, port: Number(e.target.value) || 22 }))} className="mono px-3 py-2 rounded-lg border border-slate-200 bg-white" />
-                    </div>
+
                     {sshPolicy.auth_mode === 'password_only' && sshPolicy.permit_root_login === 'prohibit-password' && (
                       <div className="bg-red-50 border border-red-200 text-red-700 rounded-lg p-3 text-xs">
                         <strong>策略冲突：</strong>「仅密码登录」与「Root 仅密钥」同时开启将导致 <span className="mono">root</span> 无法登录。
                       </div>
                     )}
-                    <p className="text-xs text-slate-600 leading-5">仅预览，不会修改服务器。初始值来自本机记录，点击“读取服务器配置”可核对实际策略。</p>
-                  <button className="kd-action primary" onClick={async()=>{
-                    try {
-                      const res=await apiFetch<{changes:string[]}>('/api/v1/servers/'+activeHost.id+'/ssh-config/preview',{method:'POST',body:JSON.stringify(sshPolicy)});
-                      if(stillCurrent())setPolicyPreview(res.changes.length?res.changes:['与本机记录一致']);
-                    }catch(e:any){notify(e.message);}
-                  }}>预览与本机记录的差异</button>
-                  {policyPreview.map(x=><div key={x} className="text-xs mono">{x}</div>)}
-                  {verifyUntil && <div className="flex gap-2">
-                    <button
-                        type="button"
-                        onClick={() => {
-                          askConfirm({
-                            title: '恢复上次 SSHD 配置',
-                            message: '将恢复上次备份的 SSHD 配置并重载服务。',
-                            confirmText: '恢复',
-                            onConfirm: async () => {
-                              try {
-                                const r = await apiFetch<{ policy: SshPolicy }>(`/api/v1/servers/${activeHost.id}/ssh-config/rollback`, { method: 'POST' });
-                                if (!stillCurrent()) return;
-                          setSshPolicy(r.policy);
-                                notify('已恢复上次配置');
-                                const live = await apiFetch<{ policy: SshPolicy; raw_config?: string }>(`/api/v1/servers/${activeHost.id}/ssh-config?live=1`).catch(() => null);
-                                if (live?.raw_config) setLiveSshdRaw(live.raw_config);
-                              } catch (e: any) { notify(e.message || '暂无可恢复的备份'); }
-                            },
-                          });
-                        }}
-                        className="px-3.5 py-2 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-medium text-slate-700"
-                      >
-                        恢复上次配置
-                      </button>
-                    </div>}
+
+                    <div className="rounded-xl bg-slate-50 border border-slate-200/80 p-3.5 space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-medium text-slate-700">如需调整：安全手动修改参考步骤</span>
+                        <button
+                          type="button"
+                          onClick={() => copyText(hardenCmd, '已复制安全修改参考命令')}
+                          className="inline-flex items-center gap-1 text-[#1A85FF] hover:underline font-medium"
+                        >
+                          <Copy className="w-3 h-3" /> 复制命令
+                        </button>
+                      </div>
+                      <pre className="mono text-[11px] text-slate-600 leading-5 whitespace-pre-wrap m-0">{hardenCmd}</pre>
+                    </div>
                   </div>
 
                   {/* 右侧：线上全部生效配置（只读） */}
@@ -2157,12 +2242,13 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
                       );
                     })() : (
                       <div className="p-6 text-center text-slate-400 min-h-[210px] flex flex-col items-center justify-center gap-2">
-                        <span>点击左侧「读取服务器配置」查看全部生效参数</span>
+                        <span>点击左侧「读取服务器实时配置」查看全部生效参数</span>
                       </div>
                     )}
                   </div>
                 </div>
-              )}
+                );
+              })()}
             </div>
           </div>
         ) : (
@@ -2223,7 +2309,7 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
                 onRevealKey={revealKey}
                 onCopyForAi={(k) => {
                   const matched = servers.find((s) => s.key_id === k.id);
-                  setCopyAiModal({ key: k, serverId: matched?.id || servers[0]?.id || '', busy: false });
+                  setCopyAiModal({ key: k, serverId: matched?.id || servers[0]?.id || '', busy: false, confirmLongTerm: false });
                 }}
                 onDeployManaged={(k) => {
                   setDeployTrigger({ seq: Date.now(), source: 'managed', managedKeyId: k.id });
@@ -2366,11 +2452,18 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
                                 title={`${sn.name}\n${sn.command}\n左键复制 · 右键菜单`}
                                 className="group relative flex items-center gap-3 p-3 rounded-xl bg-white border border-slate-200 hover:border-slate-300 cursor-pointer transition"
                               >
-                                <div className="w-9 h-9 rounded-lg bg-[#0B3D91] text-white flex items-center justify-center shrink-0">
+                                <div className={`w-9 h-9 rounded-lg text-white flex items-center justify-center shrink-0 ${sn.risk_level === 'danger' ? 'bg-red-600' : 'bg-[#0B3D91]'}`}>
                                   <Braces className="w-4 h-4" />
                                 </div>
                                 <div className="min-w-0 flex-1">
-                                  <div className="text-xs font-semibold text-slate-900 break-words leading-snug">{sn.name}</div>
+                                  <div className="flex items-center gap-1.5 flex-wrap">
+                                    <span className="text-xs font-semibold text-slate-900 break-words leading-snug">{sn.name}</span>
+                                    {sn.risk_level === 'danger' && (
+                                      <span className="shrink-0 px-1.5 py-0.5 rounded bg-red-50 border border-red-200 text-red-600 text-[10px] font-medium">
+                                        高危
+                                      </span>
+                                    )}
+                                  </div>
                                   <div className="mono text-[11px] text-slate-400 truncate mt-0.5">{sn.command}</div>
                                 </div>
                                 <div className="absolute right-2 top-1/2 -translate-y-1/2 flex items-center gap-0.5 bg-white/95 backdrop-blur-sm border border-slate-200/80 shadow-sm rounded-lg px-1 py-0.5 opacity-0 group-hover:opacity-100 transition">
@@ -2410,10 +2503,15 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
                                 className="px-4 py-2.5 flex items-center justify-between gap-3 hover:bg-slate-50"
                               >
                                 <div className="flex items-center gap-3 min-w-0 flex-1">
-                                  <div className="w-7 h-7 rounded-md bg-[#0B3D91] text-white flex items-center justify-center shrink-0">
+                                  <div className={`w-7 h-7 rounded-md text-white flex items-center justify-center shrink-0 ${sn.risk_level === 'danger' ? 'bg-red-600' : 'bg-[#0B3D91]'}`}>
                                     <Braces className="w-3.5 h-3.5" />
                                   </div>
                                   <span className="font-semibold text-slate-900 shrink-0">{sn.name}</span>
+                                  {sn.risk_level === 'danger' && (
+                                    <span className="shrink-0 px-1.5 py-0.5 rounded bg-red-50 border border-red-200 text-red-600 text-[10px] font-medium">
+                                      高危
+                                    </span>
+                                  )}
                                   <span className="mono text-slate-400 truncate">{sn.command}</span>
                                 </div>
                                 <div className="flex items-center gap-3 shrink-0">
@@ -2454,19 +2552,36 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
               {nav === 'backup' && (
                 <div className="flex-1 overflow-y-auto p-6 grid grid-cols-1 md:grid-cols-2 gap-5 items-start content-start w-full max-w-6xl">
                   <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
-                    <div className="text-sm font-semibold">导出加密配置备份</div>
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="text-sm font-semibold">导出加密配置备份</div>
+                      {lastBackupInfo && (
+                        <span className="text-[11px] text-slate-400 truncate" title={lastBackupInfo.filename}>
+                          上次导出：{new Date(lastBackupInfo.at).toLocaleString()}
+                        </span>
+                      )}
+                    </div>
                   <p className="text-xs leading-5 text-slate-600">包含主机配置、密钥引用及命令模板。密码和私钥不会导出，请另行妥善保管。恢复后请核对登录凭据和本机路径。</p>
                     <input type="password" value={backupPass} onChange={(e) => setBackupPass(e.target.value)} placeholder="备份口令（至少 8 个字符）" className="w-full px-3 py-2 rounded-lg border border-slate-200 text-xs" />
+                    <input type="password" value={backupPassConfirm} onChange={(e) => setBackupPassConfirm(e.target.value)} placeholder="再次输入备份口令以确认" className="w-full px-3 py-2 rounded-lg border border-slate-200 text-xs" />
+                    {backupPassConfirm && backupPass !== backupPassConfirm && (
+                      <div className="text-[11px] text-red-600">两次输入的备份口令不一致</div>
+                    )}
                     <button
+                      disabled={!backupPass || backupPass.trim().length < 8 || backupPass !== backupPassConfirm}
                       onClick={async () => {
+                        if (backupPass !== backupPassConfirm) return notify('两次输入的备份口令不一致');
                         try {
                           const r = await apiFetch<{ filename: string; bundle: string }>('/api/v1/backup/export', { method: 'POST', body: JSON.stringify({ passphrase: backupPass }) });
-                          setBackupPass(''); setExportedBundle(r.bundle);
-                          setExportedFilename(r.filename || 'keydeck-backup.kdbak');
-                          notify(`已生成 ${r.filename}`);
+                          setBackupPass(''); setBackupPassConfirm(''); setExportedBundle(r.bundle);
+                          const fname = r.filename || 'keydeck-backup.kdbak';
+                          setExportedFilename(fname);
+                          const info = { filename: fname, at: new Date().toISOString() };
+                          setLastBackupInfo(info);
+                          try { localStorage.setItem('kd_last_backup_v1', JSON.stringify(info)); } catch {}
+                          notify(`已生成 ${fname}`);
                         } catch (e: any) { notify(e.message); }
                       }}
-                      className="px-4 py-2 rounded-lg bg-[#1A85FF] text-white text-xs font-medium"
+                      className="px-4 py-2 rounded-lg bg-[#1A85FF] text-white text-xs font-medium disabled:opacity-50"
                     >
                       导出
                     </button>
@@ -2522,17 +2637,50 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
                     <textarea value={importBundle} onChange={(e) => setImportBundle(e.target.value)} placeholder="或在此粘贴备份内容..." className="mono w-full h-24 p-2 rounded border border-slate-200 text-xs" />
                     <input type="password" value={importPass} onChange={(e) => setImportPass(e.target.value)} placeholder="解密口令" className="w-full px-3 py-2 rounded-lg border border-slate-200 text-xs" />
                     <button
+                      disabled={importPreviewBusy || !importBundle.trim() || !importPass}
                       onClick={async () => {
+                        setImportPreviewBusy(true);
+                        setRestoreReport('');
                         try {
-                          setRestoreReport(''); const r = await apiFetch<{ imported_servers: number; skipped_servers:number; missing_credentials:number; imported_snippets:number; skipped_snippets:number }>('/api/v1/backup/import', { method: 'POST', body: JSON.stringify({ bundle: importBundle, passphrase: importPass }) });
-                          setImportPass('');
-                        setRestoreReport(`主机导入 ${r.imported_servers} 台，跳过 ${r.skipped_servers} 台，${r.missing_credentials} 台需补充凭据。命令导入 ${r.imported_snippets} 条，跳过 ${r.skipped_snippets} 条。`);
-                        loadAll();
-                        } catch (e: any) { notify(e.message); }
+                          const p = await apiFetch<{
+                            imported_servers: number;
+                            skipped_servers: number;
+                            missing_credentials: number;
+                            imported_snippets: number;
+                            skipped_snippets: number;
+                          }>('/api/v1/backup/import', {
+                            method: 'POST',
+                            body: JSON.stringify({ bundle: importBundle, passphrase: importPass, preview: true }),
+                          });
+                          askConfirm({
+                            title: '确认导入配置备份',
+                            message:
+                              `预览结果（仅新增不覆盖已有项）：\n` +
+                              `• 主机：新增 ${p.imported_servers} 台，跳过同名 ${p.skipped_servers} 台${p.missing_credentials ? `（其中 ${p.missing_credentials} 台需后续补充登录凭据）` : ''}\n` +
+                              `• 常用命令：新增 ${p.imported_snippets} 条，跳过重复 ${p.skipped_snippets} 条\n\n` +
+                              `确认写入当前配置库？`,
+                            confirmText: '确认写入恢复',
+                            onConfirm: async () => {
+                              try {
+                                const r = await apiFetch<{ imported_servers: number; skipped_servers: number; missing_credentials: number; imported_snippets: number; skipped_snippets: number }>('/api/v1/backup/import', {
+                                  method: 'POST',
+                                  body: JSON.stringify({ bundle: importBundle, passphrase: importPass }),
+                                });
+                                setImportPass('');
+                                setRestoreReport(`主机导入 ${r.imported_servers} 台，跳过 ${r.skipped_servers} 台，${r.missing_credentials} 台需补充凭据。命令导入 ${r.imported_snippets} 条，跳过 ${r.skipped_snippets} 条。`);
+                                loadAll();
+                              } catch (e: any) { notify(e.message); }
+                            },
+                          });
+                        } catch (e: any) {
+                          notify(e.message);
+                        } finally {
+                          setImportPreviewBusy(false);
+                        }
                       }}
-                      className="px-4 py-2 rounded-lg border border-slate-200 text-xs font-medium hover:bg-slate-50"
+                      className="px-4 py-2 rounded-lg border border-slate-200 text-xs font-medium hover:bg-slate-50 disabled:opacity-50"
                     >
-                      导入恢复
+                      {importPreviewBusy ? '正在解析预览…' : '预览并导入恢复'}
                     </button>
                   </div>
                 </div>
@@ -2731,10 +2879,21 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
                                 <ActionIcon className="w-4 h-4" />
                               </div>
                               <div className="min-w-0">
-                                <div className="text-[13px] font-medium text-slate-800 truncate">{auditActionLabel(a.action)}</div>
-                                <div className="text-[11px] text-slate-400 truncate mt-0.5">
-                                  {a.action}{a.ip ? ` · ${a.ip}` : ''}
+                                <div className="text-[13px] font-medium text-slate-800 truncate" title={a.action}>
+                                  {auditActionLabel(a.action)}
                                 </div>
+                                {(() => {
+                                  const detailText = formatAuditDetail(a.detail);
+                                  const isFail = !['success', 'stopped', 'requested', 'noop'].includes(a.status);
+                                  return (
+                                    <div
+                                      className={`text-[11px] truncate mt-0.5 ${isFail && detailText ? 'text-red-600' : 'text-slate-400'}`}
+                                      title={detailText || `${a.action}${a.ip ? ` · ${a.ip}` : ''}`}
+                                    >
+                                      {detailText || (a.ip ? `来源 ${a.ip}` : a.action)}
+                                    </div>
+                                  );
+                                })()}
                               </div>
                             </div>
 
@@ -3210,6 +3369,11 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
             <div className="text-slate-500">
               服务器：<span className="mono text-slate-800">{activeHost.name}</span> · 算法：<span className="mono">Ed25519</span>
             </div>
+            {accountKeyTarget === 'root' && (
+              <div className="rounded-lg bg-red-50 border border-red-200 px-3 py-2 text-red-800 leading-5">
+                <strong>高危提醒：</strong>正在为 <span className="mono">root</span> 超级管理员账号生成密钥。推荐优先给普通受限账号授权，或仅设置 24 小时临时有效期并在用完后立即撤销。
+              </div>
+            )}
             <div className="space-y-1">
               <label className="text-slate-500">有效期</label>
               <select
@@ -3626,7 +3790,9 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
         </div>
       )}
 
-      {copyAiModal && (
+      {copyAiModal && (() => {
+        const isLongTerm = !copyAiModal.key.expires_at;
+        return (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40">
           <div className="w-full max-w-md bg-white rounded-xl p-5 space-y-4 shadow-xl text-xs">
             <div className="flex justify-between items-center">
@@ -3640,9 +3806,27 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <div className="rounded-lg bg-amber-50 border border-amber-200/80 px-3 py-2 text-amber-900 leading-5">
-              将解密「<strong>{copyAiModal.key.name}</strong>」的私钥并拼装连接说明复制到剪贴板。请确认已将该公钥推送到目标服务器，用完后记得在「公钥管理」撤销。
-            </div>
+            {isLongTerm ? (
+              <div className="rounded-lg bg-red-50 border border-red-200 px-3 py-2.5 text-red-800 leading-5 space-y-2">
+                <div>
+                  <strong>长期主力私钥风险提醒：</strong>「<strong>{copyAiModal.key.name}</strong>」为<strong>长期有效</strong>密钥。建议优先新建 24 小时临时密钥发给 AI 排查；若坚持发送，用完务必在服务器撤销或轮换。
+                </div>
+                <label className="flex items-center gap-2 cursor-pointer text-red-900 font-medium">
+                  <input
+                    type="checkbox"
+                    checked={copyAiModal.confirmLongTerm}
+                    onChange={(e) =>
+                      setCopyAiModal((prev) => (prev ? { ...prev, confirmLongTerm: e.target.checked } : null))
+                    }
+                  />
+                  我已知晓风险，确认将此长期私钥复制给 AI
+                </label>
+              </div>
+            ) : (
+              <div className="rounded-lg bg-amber-50 border border-amber-200/80 px-3 py-2 text-amber-900 leading-5">
+                将解密临时密钥「<strong>{copyAiModal.key.name}</strong>」并拼装连接说明复制到剪贴板（本机到期：{new Date(copyAiModal.key.expires_at!).toLocaleString()}）。用完后请在「公钥管理」撤销服务器上的对应公钥。
+              </div>
+            )}
             <div className="space-y-1.5">
               <label className="block text-slate-600 font-medium">选择目标主机</label>
               <ServerPicker
@@ -3663,7 +3847,7 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
               </button>
               <button
                 type="button"
-                disabled={copyAiModal.busy}
+                disabled={copyAiModal.busy || (isLongTerm && !copyAiModal.confirmLongTerm)}
                 onClick={() => void handleConfirmCopyForAi()}
                 className="px-3.5 py-1.5 rounded-lg bg-[#1A85FF] hover:bg-[#1474E6] text-white font-medium disabled:opacity-50"
               >
@@ -3671,6 +3855,83 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
               </button>
             </div>
           </div>
+        </div>
+        );
+      })()}
+
+      {saveLayoutModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              const name = saveLayoutModal.name.trim();
+              if (!name) return;
+              const storageKey = 'kd_workspaces_v1_' + user.id;
+              const currentLayouts = openTabs.flatMap((t) => (t.snapshot ? [t.snapshot] : []));
+              const temporaryIds = new Set(openTabs.flatMap((t) => (t.temporary ? [t.temporary.id] : [])));
+              try {
+                const tabs = savedLayouts(currentLayouts, temporaryIds);
+                const items = readLocal<WorkspacePreset>(
+                  storageKey,
+                  (p) => typeof p.id === 'string' && typeof p.name === 'string' && Number.isFinite(p.updated) && savedLayouts(p.tabs).length > 0,
+                );
+                const existing = items.find((x) => x.name === name);
+                const commitSave = () => {
+                  const next: WorkspacePreset[] = [
+                    { id: existing?.id || crypto.randomUUID(), name, tabs, updated: Date.now() },
+                    ...items.filter((i) => i !== existing),
+                  ];
+                  if (saveLocal(storageKey, next, notify)) {
+                    setSaveLayoutModal(null);
+                    notify(`已保存工作空间「${name}」（${tabs.length} 个标签）`);
+                  }
+                };
+                if (existing) {
+                  askConfirm({
+                    title: '更新工作空间',
+                    message: `用当前终端布局替换「${existing.name}」？`,
+                    confirmText: '更新',
+                    onConfirm: commitSave,
+                  });
+                } else {
+                  commitSave();
+                }
+              } catch (err) {
+                notify(readableError(err));
+              }
+            }}
+            className="w-full max-w-sm bg-white rounded-xl p-5 space-y-3 shadow-xl text-xs"
+          >
+            <div className="flex items-center justify-between">
+              <span className="text-sm font-semibold text-slate-900">保存当前终端布局</span>
+              <button type="button" onClick={() => setSaveLayoutModal(null)} className="text-slate-400 hover:text-slate-600">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-slate-500 leading-5">
+              保存当前已打开的 {openTabs.filter((t) => t.snapshot).length} 个终端标签与分屏比例，可在「Workspaces」随时一键恢复。
+            </p>
+            <div className="space-y-1">
+              <label className="text-slate-600 font-medium">工作空间名称 *</label>
+              <input
+                value={saveLayoutModal.name}
+                onChange={(e) => setSaveLayoutModal({ name: e.target.value })}
+                required
+                autoFocus
+                maxLength={60}
+                placeholder="例如：生产集群双分屏巡检"
+                className="w-full px-3 py-2 rounded-lg border border-slate-200 outline-none focus:border-[#1A85FF]"
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+              <button type="button" onClick={() => setSaveLayoutModal(null)} className="px-3 py-1.5 rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-50">
+                取消
+              </button>
+              <button type="submit" disabled={!saveLayoutModal.name.trim()} className="px-4 py-1.5 rounded-lg bg-[#1A85FF] hover:bg-[#1474E6] text-white font-medium disabled:opacity-50">
+                保存布局
+              </button>
+            </div>
+          </form>
         </div>
       )}
 

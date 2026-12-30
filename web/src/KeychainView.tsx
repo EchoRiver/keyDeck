@@ -48,16 +48,43 @@ type DrawerState =
   | { mode: 'import' };
 
 function keyAlgoLabel(keyType: string, name?: string): string {
-  if (keyType === 'ssh_ed25519') return 'ED25519';
+  if (keyType === 'ssh_ed25519') return 'Ed25519';
   if (keyType === 'api_key') return 'API Key';
   if (keyType === 'secret') return 'Secret';
   if (name) {
     const low = name.toLowerCase();
-    if (low.includes('ed25519')) return 'ED25519';
+    if (low.includes('ed25519')) return 'Ed25519';
     if (low.includes('rsa')) return 'RSA';
     if (low.includes('ecdsa')) return 'ECDSA';
   }
   return keyType.toUpperCase();
+}
+
+function formatTempRemaining(expiresAt: string | null | undefined, nowMs: number): { label: string; urgent: boolean; expired: boolean } | null {
+  if (!expiresAt) return null;
+  const diffMs = Date.parse(expiresAt) - nowMs;
+  if (!Number.isFinite(diffMs)) return null;
+  if (diffMs <= 0) return { label: '已过期', urgent: true, expired: true };
+  const totalMin = Math.max(1, Math.ceil(diffMs / 60000));
+  if (totalMin < 60) {
+    return { label: `剩余 ${totalMin} 分钟`, urgent: totalMin <= 15, expired: false };
+  }
+  const totalHours = Math.floor(totalMin / 60);
+  const remMin = totalMin % 60;
+  if (totalHours < 24) {
+    return {
+      label: remMin > 0 ? `剩余 ${totalHours} 小时 ${remMin} 分` : `剩余 ${totalHours} 小时`,
+      urgent: false,
+      expired: false,
+    };
+  }
+  const days = Math.floor(totalHours / 24);
+  const remHours = totalHours % 24;
+  return {
+    label: remHours > 0 ? `剩余 ${days} 天 ${remHours} 小时` : `剩余 ${days} 天`,
+    urgent: false,
+    expired: false,
+  };
 }
 
 export const KeychainView: React.FC<KeychainViewProps> = ({
@@ -82,6 +109,18 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
   const [localFilter, setLocalFilter] = useState<'all' | 'used' | 'unused'>('all');
   const [drawer, setDrawer] = useState<DrawerState>({ mode: 'closed' });
   const [moreOpen, setMoreOpen] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  const hasActiveTempKey = useMemo(
+    () => keys.some((k) => k.status === 'active' && Boolean(k.expires_at)),
+    [keys],
+  );
+  useEffect(() => {
+    if (!hasActiveTempKey) return;
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => setNowMs(Date.now()), 30000);
+    return () => window.clearInterval(timer);
+  }, [hasActiveTempKey]);
 
   // Edit managed key fields
   const [editName, setEditName] = useState('');
@@ -458,10 +497,12 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
               <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3">
                 {filteredManaged.map((k) => {
                   const selected = drawer.mode === 'managed' && drawer.id === k.id;
-                  const inactive =
-                    k.status !== 'active' || Boolean(k.expires_at && Date.parse(k.expires_at) <= Date.now());
+                  const rem = formatTempRemaining(k.expires_at, nowMs);
+                  const inactive = k.status !== 'active' || Boolean(rem?.expired);
                   const sub = `Type ${keyAlgoLabel(k.key_type)} · ${
-                    inactive ? (k.status === 'revoked' ? '已撤销' : '已过期') : k.expires_at ? '临时有效' : '长期有效'
+                    inactive
+                      ? k.status === 'revoked' ? '已撤销' : '已过期'
+                      : rem ? rem.label : '长期有效'
                   }`;
                   return (
                     <div
@@ -483,13 +524,24 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-1.5 min-w-0">
                           <span className="text-xs font-semibold text-slate-900 truncate">{k.name}</span>
+                          {!inactive && rem && (
+                            <span
+                              className={`shrink-0 px-1.5 py-0.5 rounded text-[10px] font-medium border ${
+                                rem.urgent
+                                  ? 'bg-red-50 text-red-700 border-red-200/80'
+                                  : 'bg-amber-50 text-amber-700 border-amber-200/80'
+                              }`}
+                            >
+                              {rem.urgent ? '即将到期' : '临时'}
+                            </span>
+                          )}
                           {!k.note?.trim() && (
                             <span className="shrink-0 px-1.5 py-0.5 rounded text-[10px] font-medium bg-amber-50 text-amber-700 border border-amber-200/80">
                               待补备注
                             </span>
                           )}
                         </div>
-                        <div className={`text-[11px] truncate mt-0.5 ${inactive ? 'text-red-500' : 'text-slate-400'}`}>
+                        <div className={`text-[11px] truncate mt-0.5 ${inactive || rem?.urgent ? 'text-red-500 font-medium' : rem ? 'text-amber-700' : 'text-slate-400'}`}>
                           {sub}
                         </div>
                       </div>
@@ -501,8 +553,8 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
               <div className="bg-white border border-slate-200 rounded-xl divide-y divide-slate-100 overflow-hidden text-xs">
                 {filteredManaged.map((k) => {
                   const selected = drawer.mode === 'managed' && drawer.id === k.id;
-                  const inactive =
-                    k.status !== 'active' || Boolean(k.expires_at && Date.parse(k.expires_at) <= Date.now());
+                  const rem = formatTempRemaining(k.expires_at, nowMs);
+                  const inactive = k.status !== 'active' || Boolean(rem?.expired);
                   return (
                     <div
                       key={k.id}
@@ -522,6 +574,17 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                         <div className="min-w-0">
                           <div className="flex items-center gap-1.5 min-w-0">
                             <span className="font-semibold text-slate-900 truncate">{k.name}</span>
+                            {!inactive && rem && (
+                              <span
+                                className={`shrink-0 px-1.5 py-0.5 rounded text-[10px] font-medium border ${
+                                  rem.urgent
+                                    ? 'bg-red-50 text-red-700 border-red-200/80'
+                                    : 'bg-amber-50 text-amber-700 border-amber-200/80'
+                                }`}
+                              >
+                                {rem.label}
+                              </span>
+                            )}
                             {!k.note?.trim() && (
                               <span className="shrink-0 px-1.5 py-0.5 rounded text-[10px] font-medium bg-amber-50 text-amber-700 border border-amber-200/80">
                                 待补备注
@@ -937,9 +1000,14 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                 <div className="px-5 py-3.5 border-b border-slate-100 flex items-center justify-between shrink-0">
                   <div className="min-w-0">
                     <div className="text-sm font-semibold text-slate-900">编辑密钥</div>
-                    <div className="text-[11px] text-slate-400 truncate">
-                      托管密钥库 · {k.expires_at ? new Date(k.expires_at).toLocaleString() + ' 到期' : '长期有效'}
-                    </div>
+                    {(() => {
+                      const rem = formatTempRemaining(k.expires_at, nowMs);
+                      return (
+                        <div className={`text-[11px] truncate ${rem?.urgent ? 'text-red-600 font-medium' : rem ? 'text-amber-700' : 'text-slate-400'}`}>
+                          托管密钥库 · {rem ? `${rem.label}（${new Date(k.expires_at!).toLocaleString()} 到期）` : '长期有效'}
+                        </div>
+                      );
+                    })()}
                   </div>
                   <div className="flex items-center gap-1 relative shrink-0">
                     <button
