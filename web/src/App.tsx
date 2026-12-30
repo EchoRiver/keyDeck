@@ -146,6 +146,7 @@ const AUDIT_ACTION_LABELS: Record<string, string> = {
   'key.download': '下载托管密钥',
   'local_key.generate': '生成本机密钥',
   'local_key.import': '导入本机密钥',
+  'local_key.update_comment': '修改本机公钥备注',
   'local_key.delete': '删除本机密钥',
   'snippet.create': '新建片段',
   'snippet.run': '执行片段',

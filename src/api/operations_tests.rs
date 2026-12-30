@@ -336,3 +336,26 @@ fn normalize_local_fs_path_blocks_unc_and_expands_drives() {
         assert!(clean.is_dir());
     }
 }
+
+#[test]
+fn rewrite_local_pub_file_updates_comment_without_changing_fingerprint() {
+    let dir = tempfile::tempdir().unwrap();
+    let kp = generate_ssh_keypair("ed25519", "old-comment", None).unwrap();
+    let priv_path = dir.path().join("id_ed25519_demo");
+    let pub_path = dir.path().join("id_ed25519_demo.pub");
+    std::fs::write(&priv_path, &kp.private_pem).unwrap();
+    std::fs::write(&pub_path, format!("{}\n", kp.public_openssh)).unwrap();
+
+    let (rewritten, fp, old_c, new_c) =
+        rewrite_local_pub_file_comment(&pub_path, "  公司生产机\n登录专用  ").unwrap();
+    assert_eq!(fp, kp.fingerprint);
+    assert_eq!(old_c.as_deref(), Some("old-comment"));
+    assert_eq!(new_c, "公司生产机 登录专用");
+    assert!(rewritten.ends_with(" 公司生产机 登录专用"));
+    assert_eq!(std::fs::read_to_string(&pub_path).unwrap(), format!("{rewritten}\n"));
+    // Private key file must remain byte-for-byte untouched
+    assert_eq!(std::fs::read_to_string(&priv_path).unwrap(), kp.private_pem);
+    assert!(!pub_path.with_extension("pub.keydeck.tmp").exists());
+    // Reject empty comment
+    assert!(rewrite_local_pub_file_comment(&pub_path, "   ").is_err());
+}

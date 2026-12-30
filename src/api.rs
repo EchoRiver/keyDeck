@@ -75,6 +75,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/local-keys", get(list_local_keys).delete(delete_local_key))
         .route("/api/v1/local-keys/generate", post(generate_local_key))
         .route("/api/v1/local-keys/import", post(import_local_key))
+        .route("/api/v1/local-keys/comment", patch(update_local_key_comment))
         // Local filesystem read-only browser (for SFTP left pane)
         .route("/api/v1/local-fs/list", get(local_fs_list))
         .route("/api/v1/local-fs/read", get(local_fs_read))
@@ -857,6 +858,101 @@ struct ImportLocalKeyReq {
     name: String,
     #[serde(default)]
     note: String,
+}
+
+#[derive(Deserialize)]
+struct UpdateLocalKeyCommentReq {
+    name: String,
+    comment: String,
+}
+
+fn rewrite_local_pub_file_comment(
+    pub_path: &std::path::Path,
+    new_comment: &str,
+) -> Result<(String, String, Option<String>, String), (StatusCode, String)> {
+    let clean_comment = sanitize_ssh_comment(new_comment);
+    if clean_comment.is_empty() || clean_comment.chars().count() > 128 {
+        return Err((StatusCode::BAD_REQUEST, "备注长度需在 1 到 128 个字符之间".into()));
+    }
+    if !pub_path.is_file() {
+        return Err((StatusCode::NOT_FOUND, "未找到对应的本机公钥文件（.pub）".into()));
+    }
+    let raw = std::fs::read_to_string(pub_path)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("读取本机公钥失败：{e}")))?;
+    let non_empty_lines: Vec<&str> = raw.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    if non_empty_lines.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "本机公钥文件为空".into()));
+    }
+    if non_empty_lines.len() > 1 {
+        return Err((StatusCode::BAD_REQUEST, "本机 .pub 文件包含多行内容，为避免误删已中止修改".into()));
+    }
+    let line = non_empty_lines[0];
+    let pk = ssh_key::PublicKey::from_openssh(line)
+        .map_err(|_| (StatusCode::BAD_REQUEST, "无法解析本机 .pub 公钥格式".to_string()))?;
+    let orig_fp = pk.fingerprint(ssh_key::HashAlg::Sha256).to_string();
+    let old_comment = if pk.comment().is_empty() {
+        None
+    } else {
+        Some(pk.comment().to_string())
+    };
+    let rewritten = rewrite_openssh_pub_comment(line, &clean_comment);
+    let verified = ssh_key::PublicKey::from_openssh(&rewritten)
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "重写后的公钥校验失败".to_string()))?;
+    let verified_fp = verified.fingerprint(ssh_key::HashAlg::Sha256).to_string();
+    if verified_fp != orig_fp || verified.comment() != clean_comment {
+        return Err((StatusCode::INTERNAL_SERVER_ERROR, "重写后的公钥指纹校验不一致，已中止写入".into()));
+    }
+    let tmp_path = pub_path.with_extension("pub.keydeck.tmp");
+    let content = format!("{rewritten}\n");
+    std::fs::write(&tmp_path, &content)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("写入临时公钥文件失败：{e}")))?;
+    if let Err(rename_err) = std::fs::rename(&tmp_path, pub_path) {
+        let write_res = std::fs::write(pub_path, &content);
+        let _ = std::fs::remove_file(&tmp_path);
+        write_res.map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("更新本机公钥文件失败：{rename_err}; {e}"),
+            )
+        })?;
+    }
+    Ok((rewritten, orig_fp, old_comment, clean_comment))
+}
+
+async fn update_local_key_comment(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<UpdateLocalKeyCommentReq>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let user = require_user(&state, &headers)?;
+    let safe_name = validate_key_filename(&req.name)
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let pub_path = state.config.local_keys_path().join(format!("{safe_name}.pub"));
+    let (rewritten, fp, old_comment, clean_comment) =
+        rewrite_local_pub_file_comment(&pub_path, &req.comment)
+            .map_err(|(code, msg)| err_resp(code, msg))?;
+    let conn = state.db.lock().map_err(|_| err_resp(StatusCode::INTERNAL_SERVER_ERROR, "db error"))?;
+    audit::record(
+        &conn,
+        Some(user.id),
+        "127.0.0.1",
+        "local_key.update_comment",
+        &safe_name,
+        "success",
+        json!({
+            "fingerprint": fp,
+            "old_comment": old_comment,
+            "new_comment": clean_comment,
+        }),
+    );
+    Ok(Json(json!({
+        "ok": true,
+        "name": safe_name,
+        "comment": clean_comment,
+        "public_content": rewritten,
+        "fingerprint": fp,
+        "message": format!("已同步更新本机 {safe_name}.pub 公钥备注（私钥文件未改动）"),
+    })))
 }
 
 #[derive(Deserialize)]

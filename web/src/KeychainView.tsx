@@ -152,6 +152,33 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
   const [importLocalNote, setImportLocalNote] = useState('');
   const [importLocalBusy, setImportLocalBusy] = useState(false);
 
+  // Local key remarks (fallback display notes for keys without .pub + editor state)
+  const [localNotes, setLocalNotes] = useState<Record<string, string>>(() => {
+    try {
+      const raw = localStorage.getItem('kd_local_key_notes_v1');
+      return raw ? JSON.parse(raw) : {};
+    } catch {
+      return {};
+    }
+  });
+  const [localRemark, setLocalRemark] = useState('');
+  const [localRemarkBusy, setLocalRemarkBusy] = useState(false);
+
+  const resolveLocalRemark = (lk: LocalKeyItem) =>
+    localNotes[lk.name]?.trim() || lk.comment?.trim() || '';
+
+  const saveLocalNoteCache = (name: string, note: string | null) => {
+    setLocalNotes((prev) => {
+      const next = { ...prev };
+      if (note && note.trim()) next[name] = note.trim();
+      else delete next[name];
+      try {
+        localStorage.setItem('kd_local_key_notes_v1', JSON.stringify(next));
+      } catch { /* ignore */ }
+      return next;
+    });
+  };
+
   const selectedManaged = useMemo(
     () => (drawer.mode === 'managed' ? keys.find((k) => k.id === drawer.id) || null : null),
     [drawer, keys],
@@ -179,7 +206,11 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
     setImportLocalOpen(false);
     setImportLocalNote('');
     setImportLocalBusy(false);
-  }, [drawer.mode, selectedLocal?.name]);
+    if (selectedLocal) {
+      setLocalRemark(localNotes[selectedLocal.name]?.trim() || selectedLocal.comment?.trim() || '');
+      setLocalRemarkBusy(false);
+    }
+  }, [drawer.mode, selectedLocal?.name, selectedLocal?.comment]);
 
   // Dismiss more menu on outside click / Escape
   useEffect(() => {
@@ -234,12 +265,18 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
       if (localFilter === 'used' && usedBy.length === 0) return false;
       if (localFilter === 'unused' && usedBy.length > 0) return false;
       if (!q) return true;
-      return [lk.name, lk.fingerprint || '', lk.comment || '', ...usedBy.map((s) => `${s.name} ${s.host}`)]
+      return [
+        lk.name,
+        lk.fingerprint || '',
+        lk.comment || '',
+        localNotes[lk.name] || '',
+        ...usedBy.map((s) => `${s.name} ${s.host}`),
+      ]
         .join(' ')
         .toLowerCase()
         .includes(q);
     });
-  }, [localRows, localFilter, q]);
+  }, [localRows, localFilter, q, localNotes]);
 
   const makeSmartLocalName = (purpose: string) => {
     const d = new Date();
@@ -544,6 +581,11 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                         <div className={`text-[11px] truncate mt-0.5 ${inactive || rem?.urgent ? 'text-red-500 font-medium' : rem ? 'text-amber-700' : 'text-slate-400'}`}>
                           {sub}
                         </div>
+                        {k.note?.trim() && (
+                          <div className="text-[11px] text-slate-500 truncate mt-0.5" title={k.note}>
+                            {k.note}
+                          </div>
+                        )}
                       </div>
                     </div>
                   );
@@ -593,6 +635,7 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                           </div>
                           <div className="text-[11px] text-slate-400 truncate">
                             Type {keyAlgoLabel(k.key_type)} · {k.expires_at ? new Date(k.expires_at).toLocaleString() + ' 到期' : '长期有效'}
+                            {k.note?.trim() ? ` · ${k.note}` : ''}
                           </div>
                         </div>
                       </div>
@@ -647,6 +690,7 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
               <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3">
                 {filteredLocal.map(({ lk, usedBy }) => {
                   const selected = drawer.mode === 'local' && drawer.name === lk.name;
+                  const remark = resolveLocalRemark(lk);
                   const sub = `Type ${keyAlgoLabel('', lk.name)}${
                     usedBy.length ? ` · 已关联 ${usedBy.map((s) => s.name).join('、')}` : ' · 未关联'
                   }`;
@@ -675,6 +719,11 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                         >
                           {sub}
                         </div>
+                        {remark && (
+                          <div className="text-[11px] text-slate-500 truncate mt-0.5" title={remark}>
+                            {remark}
+                          </div>
+                        )}
                       </div>
                     </div>
                   );
@@ -684,6 +733,7 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
               <div className="bg-white border border-slate-200 rounded-xl divide-y divide-slate-100 overflow-hidden text-xs">
                 {filteredLocal.map(({ lk, usedBy }) => {
                   const selected = drawer.mode === 'local' && drawer.name === lk.name;
+                  const remark = resolveLocalRemark(lk);
                   return (
                     <div
                       key={lk.name}
@@ -697,7 +747,14 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                           <KeyRound className="w-4 h-4" />
                         </div>
                         <div className="min-w-0">
-                          <div className="mono font-semibold text-slate-900 truncate">{lk.name}</div>
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span className="mono font-semibold text-slate-900 truncate">{lk.name}</span>
+                            {remark && (
+                              <span className="text-[11px] text-slate-500 truncate" title={remark}>
+                                · {remark}
+                              </span>
+                            )}
+                          </div>
                           <div className={`text-[11px] truncate ${usedBy.length ? 'text-[#0B5ED7]' : 'text-slate-400'}`}>
                             {usedBy.length ? `已关联：${usedBy.map((s) => s.name).join('、')}` : '未关联主机'}
                           </div>
@@ -1235,7 +1292,7 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                   <div className="min-w-0">
                     <div className="text-sm font-semibold text-slate-900">本机密钥详情</div>
                     <div className="mono text-[11px] text-slate-400 truncate" title={localKeysDir}>
-                      {localKeysDir}（只读扫描）
+                      {localKeysDir}（私钥只读）
                     </div>
                   </div>
                   <button
@@ -1255,6 +1312,63 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                       {lk.name}
                     </div>
                   </div>
+
+                  <form
+                    onSubmit={async (e) => {
+                      e.preventDefault();
+                      const next = localRemark.trim();
+                      if (!next || localRemarkBusy) return;
+                      if (lk.has_public) {
+                        setLocalRemarkBusy(true);
+                        try {
+                          const r = await apiFetch<{ message?: string }>('/api/v1/local-keys/comment', {
+                            method: 'PATCH',
+                            body: JSON.stringify({ name: lk.name, comment: next }),
+                          });
+                          saveLocalNoteCache(lk.name, null);
+                          onNotify(r.message || `已更新本机 ${lk.name}.pub 备注`);
+                          onReload();
+                        } catch (err: any) {
+                          onNotify(err.message || '修改本机公钥备注失败');
+                        } finally {
+                          setLocalRemarkBusy(false);
+                        }
+                      } else {
+                        saveLocalNoteCache(lk.name, next);
+                        onNotify('已保存本机展示备注（未检测到 .pub 文件，未改动私钥文件）');
+                      }
+                    }}
+                    className="space-y-1.5"
+                  >
+                    <label className="text-slate-500">
+                      {lk.has_public ? '公钥注释 / 备注' : '备注（仅本地展示）'}
+                    </label>
+                    <div className="flex gap-1.5">
+                      <input
+                        value={localRemark}
+                        onChange={(e) => setLocalRemark(e.target.value)}
+                        maxLength={128}
+                        placeholder="填写用途或归属人，如：公司生产机登录"
+                        className="flex-1 min-w-0 px-3 py-2 rounded-lg border border-slate-200 bg-white focus:border-[#1A85FF] outline-none"
+                      />
+                      <button
+                        type="submit"
+                        disabled={
+                          localRemarkBusy ||
+                          !localRemark.trim() ||
+                          localRemark.trim() === resolveLocalRemark(lk)
+                        }
+                        className="px-3 py-2 rounded-lg bg-[#1A85FF] hover:bg-[#1474E6] text-white font-medium shrink-0 disabled:opacity-40"
+                      >
+                        {localRemarkBusy ? '保存中…' : '保存'}
+                      </button>
+                    </div>
+                    <div className="text-[11px] text-slate-400 leading-4">
+                      {lk.has_public
+                        ? `将同步更新本机 ${lk.name}.pub 末尾注释（绝不改动私钥文件），复制或推送公钥自动生效。`
+                        : '未找到 .pub 公钥文件，备注仅保存在 KeyDeck 展示（绝不改动私钥文件）。'}
+                    </div>
+                  </form>
 
                   <div className="space-y-1">
                     <label className="text-slate-500">完整路径</label>
@@ -1313,7 +1427,7 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                       type="button"
                       onClick={() => {
                         setImportLocalOpen(true);
-                        setImportLocalNote('');
+                        setImportLocalNote(resolveLocalRemark(lk));
                       }}
                       className="w-full py-2 rounded-lg border border-slate-200 hover:bg-slate-50 text-slate-700 text-xs font-medium"
                     >
