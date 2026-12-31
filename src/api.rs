@@ -94,7 +94,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/servers/:id/pin", patch(pin_server))
         .route("/api/v1/servers/:id/copy", get(copy_server_info))
         .route("/api/v1/servers/:id/host-keys", get(known_hosts::list))
+        .route("/api/v1/servers/:id/host-keys/remove", post(known_hosts::remove))
         .route("/api/v1/servers/:id/test", post(test_server_connection))
+        .route("/api/v1/servers/:id/session-auth", post(set_session_auth).delete(clear_session_auth))
+        .route("/api/v1/servers/batch/update", patch(batch_update_servers))
         .route("/api/v1/servers/:id/open-terminal", post(open_terminal))
         .route("/api/v1/servers/:id/terminal/ws", get(crate::terminal::terminal_ws))
         .route("/api/v1/services/:id/:kind/ws", get(crate::terminal::services::ws))
@@ -1871,6 +1874,7 @@ async fn delete_server(
     let conn = state.db.lock().map_err(|_| err_resp(StatusCode::INTERNAL_SERVER_ERROR, "db error"))?;
     conn.execute("DELETE FROM servers WHERE id = ?1", params![id])
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    crate::terminal::identity::clear_session_password(&id);
     audit::record(&conn, Some(user.id), "127.0.0.1", "server.delete", &id, "success", json!({}));
     Ok(Json(json!({ "ok": true })))
 }
@@ -3888,7 +3892,7 @@ async fn delete_snippet(
 }
 
 mod execution;
-mod known_hosts;
+pub(crate) mod known_hosts;
 use execution::run_snippet;
 
 async fn list_command_history(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Json<Vec<serde_json::Value>>> {
@@ -3979,6 +3983,127 @@ async fn list_audit_logs(
     let rows = audit::query(&conn, q.action.as_deref(), q.limit)
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(rows))
+}
+
+#[derive(Deserialize)]
+struct BatchUpdateServersReq {
+    ids: Vec<String>,
+    #[serde(default)]
+    group_name: Option<String>,
+    #[serde(default)]
+    env: Option<String>,
+}
+
+async fn batch_update_servers(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<BatchUpdateServersReq>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let user = require_user(&state, &headers)?;
+    let mut ids: Vec<String> = req
+        .ids
+        .into_iter()
+        .map(|id| id.trim().to_owned())
+        .filter(|id| !id.is_empty())
+        .collect();
+    ids.sort();
+    ids.dedup();
+    if ids.is_empty() || ids.len() > 500 {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "请选择 1–500 台主机"));
+    }
+    let group = req
+        .group_name
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    if let Some(group) = &group {
+        if group.chars().count() > 64 || group.chars().any(char::is_control) {
+            return Err(err_resp(StatusCode::BAD_REQUEST, "分组名称过长或包含控制字符"));
+        }
+    }
+    let env = req
+        .env
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    if let Some(env) = &env {
+        if env.chars().count() > 32 || env.chars().any(char::is_control) {
+            return Err(err_resp(StatusCode::BAD_REQUEST, "环境名称无效"));
+        }
+    }
+    if group.is_none() && env.is_none() {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "请指定要修改的分组或环境"));
+    }
+    let now = Utc::now().to_rfc3339();
+    let conn = state
+        .db
+        .lock()
+        .map_err(|_| err_resp(StatusCode::INTERNAL_SERVER_ERROR, "本地数据库暂时不可用"))?;
+    let mut updated = 0usize;
+    for id in &ids {
+        let changed = conn
+            .execute(
+                "UPDATE servers SET group_name=COALESCE(?1, group_name), env=COALESCE(?2, env), updated_at=?3 WHERE id=?4",
+                params![group.as_deref(), env.as_deref(), &now, id],
+            )
+            .map_err(|_| err_resp(StatusCode::INTERNAL_SERVER_ERROR, "批量更新主机失败，请检查本地存储"))?;
+        updated += changed;
+    }
+    audit::record(
+        &conn,
+        Some(user.id),
+        "127.0.0.1",
+        "server.batch_update",
+        "servers",
+        "success",
+        json!({"requested": ids.len(), "updated": updated, "group_name": group, "env": env}),
+    );
+    Ok(Json(json!({"updated": updated, "requested": ids.len()})))
+}
+
+#[derive(Deserialize)]
+struct SessionAuthReq {
+    password: String,
+}
+
+/// 仅保存在本机内存中的临时登录密码，用于本次运行期间的后台操作（SFTP / 转发 / 命令执行等）
+async fn set_session_auth(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<SessionAuthReq>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let user = require_user(&state, &headers)?;
+    let server = {
+        let conn = state
+            .db
+            .lock()
+            .map_err(|_| err_resp(StatusCode::INTERNAL_SERVER_ERROR, "本地数据库暂时不可用"))?;
+        load_server_by_id(&conn, &id)?
+    };
+    let expires_at =
+        crate::terminal::identity::set_session_password(&state, &server, &req.password)
+            .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
+    if let Ok(conn) = state.db.lock() {
+        audit::record(
+            &conn,
+            Some(user.id),
+            "127.0.0.1",
+            "server.session_auth",
+            &server.name,
+            "success",
+            json!({"expires_at": expires_at, "storage": "memory"}),
+        );
+    }
+    Ok(Json(json!({"ok": true, "expires_at": expires_at})))
+}
+
+async fn clear_session_auth(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let _user = require_user(&state, &headers)?;
+    crate::terminal::identity::clear_session_password(&id);
+    Ok(Json(json!({"ok": true})))
 }
 
 mod backup;

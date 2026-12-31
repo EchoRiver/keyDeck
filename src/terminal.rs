@@ -21,6 +21,7 @@ use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use serde::Deserialize;
 use serde_json::json;
 use std::io::{Read, Write};
+use std::path::PathBuf;
 use tokio::sync::mpsc;
 
 #[derive(Deserialize)]
@@ -35,6 +36,8 @@ pub struct TerminalWsQuery {
 struct ClientMsg {
     #[serde(rename = "type")]
     kind: String,
+    #[serde(default)]
+    id: Option<String>,
     #[serde(default)]
     data: Option<String>,
     #[serde(default)]
@@ -105,7 +108,8 @@ pub async fn terminal_ws(
         .protocols(["keydeck"])
         .on_upgrade(move |mut socket| async move {
             let (tx, reviews) = mpsc::channel(1);
-            let login = match identity::Login::for_terminal(&state, &server, tx).await {
+            let (ask_tx, ask_requests) = mpsc::channel(1);
+            let login = match identity::Login::for_terminal(&state, &server, tx, ask_tx).await {
                 Ok(login) => login,
                 Err(message) => {
                     let _ = socket
@@ -118,7 +122,8 @@ pub async fn terminal_ws(
             };
             let mut cmd = CommandBuilder::new("ssh");
             login.apply_pty(&mut cmd);
-            handle_pty_socket(socket, cols, rows, cmd, true, Some(reviews)).await;
+            let debug_log = login.debug_log_path();
+            handle_pty_socket(socket, cols, rows, cmd, true, Some(reviews), Some(ask_requests), debug_log).await;
         }))
 }
 
@@ -160,9 +165,15 @@ pub async fn quick_terminal_ws(
 ) -> crate::api::ApiResult<Response> {
     let user = terminal_user(&state, &headers)
         .ok_or_else(|| (StatusCode::UNAUTHORIZED, Json(json!({"error":"未授权"}))))?;
-    let args = target
+    // 临时对话连接同样记录调试日志，用于判断认证是否成功
+    let quick_log = tempfile::NamedTempFile::new().ok();
+    let quick_log_path = quick_log.as_ref().map(|file| file.path().to_path_buf());
+    let mut args = target
         .arguments()
         .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({"error":e}))))?;
+    if let Some(path) = quick_log_path.as_deref().and_then(|p| p.to_str()) {
+        args.splice(0..0, ["-v".to_string(), "-E".to_string(), path.to_string()]);
+    }
     let mut cmd = CommandBuilder::new("ssh");
     cmd.args(args);
     for key in identity::sensitive_env(&state.config.security.master_key_env) {
@@ -179,7 +190,8 @@ pub async fn quick_terminal_ws(
             json!({"port":target.port,"temporary":true}),
         );
     }
-    Ok(ws.protocols(["keydeck"]).on_upgrade(move |socket| {
+    Ok(ws.protocols(["keydeck"]).on_upgrade(move |socket| async move {
+        let _quick_log_keepalive = quick_log;
         handle_pty_socket(
             socket,
             target.cols.unwrap_or(100).clamp(20, 400),
@@ -187,7 +199,10 @@ pub async fn quick_terminal_ws(
             cmd,
             true,
             None,
+            None,
+            quick_log_path,
         )
+        .await;
     }))
 }
 
@@ -215,7 +230,43 @@ pub async fn local_terminal_ws(
     }
     Ok(ws
         .protocols(["keydeck"])
-        .on_upgrade(move |socket| handle_pty_socket(socket, cols, rows, cmd, false, None)))
+        .on_upgrade(move |socket| handle_pty_socket(socket, cols, rows, cmd, false, None, None, None)))
+}
+
+fn monitor_ssh_log(path: PathBuf, tx: mpsc::UnboundedSender<String>) {
+    let mut seen = 0usize;
+    loop {
+        if tx.is_closed() {
+            return;
+        }
+        if let Ok(bytes) = std::fs::read(&path) {
+            if bytes.len() > seen {
+                let appended = String::from_utf8_lossy(&bytes[seen..]).to_ascii_lowercase();
+                seen = bytes.len();
+                if appended.contains("permission denied")
+                    || appended.contains("too many authentication failures")
+                    || appended.contains("no more authentication methods")
+                    || appended.contains("authentication failed")
+                {
+                    let message = host_trust::diagnostic(&String::from_utf8_lossy(&bytes))
+                        .unwrap_or("SSH 认证失败，请核对登录账号、密钥、密码和服务器允许的认证方式。");
+                    let _ = tx.send(
+                        json!({"type":"auth_state","state":"failed","message":message}).to_string(),
+                    );
+                    return;
+                }
+                if appended.contains("authentication succeeded")
+                    || appended.contains("authenticated to ")
+                {
+                    let _ = tx.send(
+                        json!({"type":"auth_state","state":"authenticated"}).to_string(),
+                    );
+                    return;
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(120));
+    }
 }
 
 async fn handle_pty_socket(
@@ -225,6 +276,8 @@ async fn handle_pty_socket(
     cmd: CommandBuilder,
     ssh: bool,
     reviews: Option<mpsc::Receiver<host_trust::Review>>,
+    auth_requests: Option<mpsc::Receiver<identity::AuthPrompt>>,
+    debug_log: Option<PathBuf>,
 ) {
     let (mut ws_tx, mut ws_rx) = socket.split();
     let pty_system = native_pty_system();
@@ -274,6 +327,12 @@ async fn handle_pty_socket(
     };
     let master = pair.master;
     let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(64);
+    let (state_tx, mut state_rx) = mpsc::unbounded_channel::<String>();
+    let _state_tx_keepalive = state_tx.clone();
+    if let Some(path) = debug_log {
+        let tx = state_tx.clone();
+        std::thread::spawn(move || monitor_ssh_log(path, tx));
+    }
     std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
         loop {
@@ -289,14 +348,26 @@ async fn handle_pty_socket(
         }
     });
     let mut reviews = reviews.unwrap_or_else(|| mpsc::channel(1).1);
+    let mut auth_requests = auth_requests.unwrap_or_else(|| mpsc::channel(1).1);
     let mut pending = None;
+    let mut pending_auth: Option<identity::AuthPrompt> = None;
     let mut tail = Vec::new();
     let mut reached_eof = false;
     loop {
         let msg = tokio::select! {
+            Some(frame) = state_rx.recv() => {
+                if ws_tx.send(Message::Text(frame)).await.is_err() { break; }
+                continue;
+            }
             Some(review) = reviews.recv() => {
                 if pending.is_some() || ws_tx.send(Message::Text(review.message())).await.is_err() { break; }
                 pending = Some(review);
+                continue;
+            }
+            Some(prompt) = auth_requests.recv() => {
+                if pending_auth.is_some() { continue; }
+                if ws_tx.send(Message::Text(prompt.message())).await.is_err() { break; }
+                pending_auth = Some(prompt);
                 continue;
             }
             next = out_rx.recv() => {
@@ -331,7 +402,14 @@ async fn handle_pty_socket(
                                 );
                             }
                         }
-                        "input" if pending.is_none() => {
+                        "auth_answer" => {
+                            if let Some(value) = parsed.data {
+                                if let Some(id) = parsed.id {
+                                    identity::AuthPrompt::answer(&mut pending_auth, &id, value);
+                                }
+                            }
+                        }
+                        "input" if pending.is_none() && pending_auth.is_none() => {
                             if let Some(d) = parsed.data {
                                 if writer.write_all(d.as_bytes()).is_err() {
                                     break;
@@ -353,7 +431,7 @@ async fn handle_pty_socket(
                     }
                 }
             }
-            Message::Binary(bin) if pending.is_none() => {
+            Message::Binary(bin) if pending.is_none() && pending_auth.is_none() => {
                 if writer.write_all(&bin).is_err() {
                     break;
                 }

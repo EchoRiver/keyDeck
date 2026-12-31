@@ -2,22 +2,25 @@ import React,{useEffect,useRef,useState} from 'react';
 import {ArrowRight,ArrowLeftRight,Check,Clock,Copy,Globe,Network,Play,Square,Plus,Pencil,Trash2,X,ShieldCheck} from 'lucide-react';
 import {endpoint} from './Hosts';
 import {binding,identity,readableError,readLocal,saveLocal,serviceSocket,type ServiceProps} from './serviceChannel';
+import {HostKeyReview,parseRequest,type TrustRequest} from './HostKeyReview';
+import {promptSessionCredential,sessionCredentialNeeded} from './sessionCredential';
 
 const titles={local:'本地转发',remote:'远程转发',dynamic:'动态代理'};
 const autoStopChoices:[number,string][]=[[0,'手动关闭'],[30,'30 分钟'],[120,'2 小时'],[480,'8 小时']];
 type Mode=keyof typeof titles;
-type Rule={id:string;name:string;serverId:string;bound:string;action:Mode;listen:number;destination:string;target_port:number;autoStopMinutes?:number};
+type Rule={id:string;name:string;serverId:string;bound:string;action:Mode;listen:number;destination:string;target_port:number;autoStopMinutes?:number;autoStart?:boolean};
 type Runtime={state:'starting'|'running'|'error'|'stopping';info?:string;expiresAt?:number};
 const valid=(r:Rule)=>typeof r.id==='string'&&typeof r.name==='string'&&typeof r.serverId==='string'&&typeof r.bound==='string'&&
   Object.hasOwnProperty.call(titles,r.action)&&Number.isInteger(r.listen)&&r.listen>0&&r.listen<=65535&&
   (r.autoStopMinutes===undefined||(Number.isInteger(r.autoStopMinutes)&&r.autoStopMinutes>=0&&r.autoStopMinutes<=1440))&&
+  (r.autoStart===undefined||typeof r.autoStart==='boolean')&&
   (r.action==='dynamic'||(typeof r.destination==='string'&&!!r.destination.trim()&&Number.isInteger(r.target_port)&&r.target_port>0&&r.target_port<=65535));
 const address=(r:Rule)=>'127.0.0.1:'+r.listen;
 const entryUrl=(r:Rule)=>r.action==='dynamic'?'socks5://'+address(r):address(r);
 const dest=(r:Rule)=>r.action==='dynamic'?'SOCKS 5':(r.destination.includes(':')?'['+r.destination+']':r.destination)+':'+r.target_port;
 const names={starting:'正在启动',running:'监听中',error:'未建立',stopping:'停止中'};
 const field='mt-1.5 w-full min-w-0 px-3 py-2 border border-slate-200 rounded-lg text-[13px] font-normal bg-white';
-type Props=ServiceProps&{visible:boolean;storage:string};
+type Props=ServiceProps&{visible:boolean;storage:string;autoStartFor?:{serverId:string;seq:number}|null};
 
 function formatRemaining(expiresAt:number,now:number){
   const mins=Math.max(1,Math.ceil((expiresAt-now)/60000));
@@ -29,12 +32,26 @@ function formatRemaining(expiresAt:number,now:number){
   return `${mins} 分钟`;
 }
 
-export function PortForwards({visible,servers,storage,notify,ask,onBusy}:Props){
+export function PortForwards({visible,servers,storage,notify,ask,onBusy,autoStartFor}:Props){
   const [rules,setRules]=useState<Rule[]>(()=>readLocal<Rule>(storage,valid));
   const [draft,setDraft]=useState<Rule>();
   const [status,setStatus]=useState<Record<string,Runtime>>({});
   const [filter,setFilter]=useState('');
   const [copiedKey,setCopiedKey]=useState<string|null>(null);
+  const [hostKey,setHostKey]=useState<TrustRequest|null>(null);
+  // 多条转发同时首次连接同一主机时排队核对，避免后到的指纹请求覆盖前者
+  const hostKeyQueue=useRef<{request:TrustRequest;ws:WebSocket}[]>([]);
+  const syncHostKey=()=>setHostKey(hostKeyQueue.current[0]?.request??null);
+  function enqueueHostKey(request:TrustRequest,ws:WebSocket){
+    const q=hostKeyQueue.current;
+    if(q.some(item=>item.request.id===request.id))return;
+    q.push({request,ws});
+    syncHostKey();
+  }
+  function dropHostKeyFor(ws:WebSocket){
+    hostKeyQueue.current=hostKeyQueue.current.filter(item=>item.ws!==ws);
+    syncHostKey();
+  }
   const [now,setNow]=useState(()=>Date.now());
   const sockets=useRef(new Map<string,WebSocket|null>());
   const timers=useRef(new Map<string,number>());
@@ -151,6 +168,7 @@ export function PortForwards({visible,servers,storage,notify,ask,onBusy}:Props){
       const end=(info?:string)=>{
         if(!owns())return;
         clearTimer(id);
+        dropHostKeyFor(ws);
         sockets.current.delete(id);update(id,info?{state:'error',info}:undefined);ws.close();
       };
       ws.onopen=()=>{if(owns())ws.send(JSON.stringify({...identity(s),confirmed:true,action:rule.action,listen:rule.listen,destination:rule.destination,target_port:rule.target_port}));};
@@ -158,7 +176,18 @@ export function PortForwards({visible,servers,storage,notify,ask,onBusy}:Props){
         if(!owns())return;
         try{
           const value=JSON.parse(e.data);
-          if(value.type==='error')end(value.message||'启动失败');
+          if(value.type==='host_key'){
+            const request=parseRequest(value);
+            if(request)enqueueHostKey(request,ws);
+            else end('主机指纹请求无效，请重试。');
+          }
+          else if(value.type==='error'){
+            const message=value.message||'启动失败';
+            if(sessionCredentialNeeded(s,message)){
+              end();
+              void promptSessionCredential(s,message).then(password=>{if(password!==null)void start(rule);});
+            }else end(message);
+          }
           else if(value.type==='done')end();
           else if(value.type==='listening'||value.type==='warning'){
             const mins=rule.autoStopMinutes||0;
@@ -176,6 +205,14 @@ export function PortForwards({visible,servers,storage,notify,ask,onBusy}:Props){
       ws.onerror=()=>end('无法连接本机转发服务。');
     }catch(e){clearTimer(id);sockets.current.delete(id);update(id,{state:'error',info:readableError(e)});}
   }
+  function decideHostKey(id:string,allow:boolean){
+    const q=hostKeyQueue.current;
+    const index=q.findIndex(item=>item.request.id===id);
+    if(index<0)return;
+    const [item]=q.splice(index,1);
+    syncHostKey();
+    if(item.ws.readyState===WebSocket.OPEN)item.ws.send(JSON.stringify({type:allow?'host_key_accept':'host_key_reject',data:id}));
+  }
   function confirmStart(r:Rule){
     const s=servers.find(x=>x.id===r.serverId);
     if(!s)return;
@@ -184,6 +221,19 @@ export function PortForwards({visible,servers,storage,notify,ask,onBusy}:Props){
     const timerHint=r.autoStopMinutes?`\n将在启动 ${r.autoStopMinutes>=60?(r.autoStopMinutes/60)+' 小时':r.autoStopMinutes+' 分钟'} 后自动断开。`:'\n退出 KeyDeck 时转发会停止。';
     ask({title:'启动'+titles[r.action],message:r.name+' · '+endpoint(s)+'\n'+address(r)+' → '+dest(r)+'\n\n'+detail+timerHint,confirmText:'确认启动',danger:r.action==='remote',onConfirm:()=>start(r)});
   }
+  const lastAutoSeq=useRef(0);
+  useEffect(()=>{
+    if(!autoStartFor||lastAutoSeq.current===autoStartFor.seq)return;
+    lastAutoSeq.current=autoStartFor.seq;
+    const targetServer=servers.find(x=>x.id===autoStartFor.serverId);
+    if(!targetServer)return;
+    rulesRef.current.forEach(rule=>{
+      if(!rule.autoStart||rule.serverId!==targetServer.id)return;
+      if(binding(targetServer)!==rule.bound||live(rule.id)||sockets.current.has(rule.id))return;
+      notify(`自动启动转发「${rule.name}」`);
+      void start(rule);
+    });
+  },[autoStartFor,servers]);
   if(!visible)return null;
   const filtered=rules.filter(r=>[r.name,titles[r.action],address(r),dest(r),servers.find(s=>s.id===r.serverId)?.name].join(' ').toLowerCase().includes(filter.trim().toLowerCase()));
   const edit=(fields:Partial<Rule>)=>setDraft(d=>d&&{...d,...fields});
@@ -213,6 +263,7 @@ export function PortForwards({visible,servers,storage,notify,ask,onBusy}:Props){
               <span className="text-slate-500">
                 {titles[r.action]} · {s?.name||'主机已移除'}
                 {!!r.autoStopMinutes && ` · 定时 ${r.autoStopMinutes>=60?(r.autoStopMinutes/60)+'小时':r.autoStopMinutes+'分钟'}`}
+                {r.autoStart && ' · 打开主机时自动启动'}
               </span>
             </div>
             <span className={'ml-auto shrink-0 rounded px-2 py-1 '+(run?.state==='running'?'text-emerald-700 bg-emerald-50':run?.state==='error'?'text-red-700 bg-red-50':'text-slate-500 bg-slate-100')}>
@@ -286,9 +337,18 @@ export function PortForwards({visible,servers,storage,notify,ask,onBusy}:Props){
             ))}
           </div>
         </div>
+        <label className="flex items-center gap-2 text-xs text-slate-600">
+          <input type="checkbox" checked={!!draft.autoStart} onChange={e=>edit({autoStart:e.target.checked})}/>
+          打开该主机会话时自动启动此转发
+        </label>
         <p className="text-xs bg-blue-50 text-blue-800 rounded-lg p-3 leading-5">{draft.action==='dynamic'?'应用可使用本机 SOCKS 代理，由 SSH 主机访问目标。':draft.action==='local'?'访问本机监听端口时，通过 SSH 主机连接目标服务。':'访问远端监听端口时，通过本机连接目标。请核实服务器的 GatewayPorts 策略。'}</p>
         <div className="flex justify-end gap-2"><button className="kd-action" type="button" onClick={()=>setDraft(undefined)}>取消</button><button className="kd-action primary">保存规则</button></div>
       </form>
+      {hostKey&&(
+        <div className="fixed inset-0 z-[95]">
+          <HostKeyReview key={hostKey.id} request={hostKey} target={'端口转发 · '+hostKey.key.host} focused decide={decideHostKey}/>
+        </div>
+      )}
     </div>}
   </div>;
 }

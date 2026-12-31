@@ -25,7 +25,7 @@ fn host(auth: &str) -> ServerView {
 
 #[test]
 fn ssh_options_follow_identity_and_auth_mode() {
-    let args = ssh_args(&host("key"), Some("temporary key"), true, false).unwrap();
+    let args = ssh_args(&host("key"), Some("temporary key"), true, false, None).unwrap();
     assert!(args.windows(2).any(|pair| pair == ["-i", "temporary key"]));
     assert!(args
         .windows(2)
@@ -39,16 +39,19 @@ fn ssh_options_follow_identity_and_auth_mode() {
     ] {
         assert!(args.iter().any(|arg| arg == required));
     }
-    let args = ssh_args(&host("password"), Some("never use"), false, false).unwrap();
+    let args = ssh_args(&host("password"), Some("never use"), false, false, None).unwrap();
     assert!(args.iter().any(|a| a == "-oStrictHostKeyChecking=yes"));
     assert!(!args.iter().any(|a| a == "-i" || a == "never use"));
     assert!(args.iter().any(|a| a == "-oPubkeyAuthentication=no"));
-    let args = ssh_args(&host("key_and_password"), None, false, true).unwrap();
+    assert!(args
+        .iter()
+        .any(|a| a == "-oPreferredAuthentications=password,keyboard-interactive"));
+    let args = ssh_args(&host("key_and_password"), None, false, true, None).unwrap();
     assert!(args.iter().any(|a| a == "-oStrictHostKeyChecking=ask"));
     assert!(args
         .iter()
-        .any(|a| a == "-oPreferredAuthentications=publickey,password"));
-    assert!(ssh_args(&host("unknown"), None, false, false).is_err());
+        .any(|a| a == "-oPreferredAuthentications=publickey,password,keyboard-interactive"));
+    assert!(ssh_args(&host("unknown"), None, false, false, None).is_err());
 }
 
 #[test]
@@ -60,10 +63,10 @@ fn prompts_are_one_shot_and_bound_to_the_destination() {
         key_password: None,
     };
     for wrong in [
-        "password:",
         "ops@jump.invalid's password:",
         "admin@test.invalid's password:",
         "Enter passphrase for key 'not-a-managed-key':",
+        "Verification code:",
     ] {
         assert_eq!(prompts.take(wrong), None);
     }
@@ -155,4 +158,54 @@ fn invalid_target_or_multiline_secret_is_rejected() {
     assert!(validate_target("test.invalid", "user", 0, None).is_err());
     assert!(validate_target("test.invalid", "user", 22, Some("bad hop")).is_err());
     assert!(validate_secret("first\nsecond").is_err());
+}
+
+#[test]
+fn keyboard_interactive_password_prompts_use_stored_password_only_when_safe() {
+    let mut prompts = Prompts {
+        destination: "deploy@test.invalid".into(),
+        password: Some("offline-only".into()),
+        key_file: None,
+        key_password: None,
+    };
+    assert_eq!(prompts.take("Password:").as_deref(), Some("offline-only"));
+    let mut prompts = Prompts {
+        destination: "deploy@test.invalid".into(),
+        password: Some("offline-only".into()),
+        key_file: None,
+        key_password: None,
+    };
+    assert_eq!(prompts.take("Verification code:"), None);
+    assert_eq!(prompts.take("New password:"), None);
+    assert_eq!(prompts.take("One-time password:"), None);
+}
+
+#[test]
+fn auth_prompt_answer_is_single_use_and_id_bound() {
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    let mut pending = Some(AuthPrompt {
+        id: "ask-1".into(),
+        prompt: "Verification code:".into(),
+        answer: tx,
+    });
+    AuthPrompt::answer(&mut pending, "wrong-id", "000000".into());
+    assert!(pending.is_some());
+    AuthPrompt::answer(&mut pending, "ask-1", "123456".into());
+    assert!(pending.is_none());
+    assert_eq!(rx.try_recv().unwrap(), "123456");
+}
+
+#[test]
+fn session_binding_tracks_target_and_jump_host() {
+    let mut server = host("password");
+    let original = session_binding(&server);
+    server.username = "other".into();
+    assert_ne!(original, session_binding(&server));
+    server.username = "deploy".into();
+    assert_eq!(original, session_binding(&server));
+    server.port = 22;
+    assert_ne!(original, session_binding(&server));
+    server.port = 2222;
+    server.proxy_jump = None;
+    assert_ne!(original, session_binding(&server));
 }

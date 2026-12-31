@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { Check, Copy, X } from 'lucide-react';
 import { apiFetch, type ServerItem, type SnippetItem } from './api';
 import { endpoint } from './Hosts';
+import { promptSessionCredential, sessionCredentialNeeded } from './sessionCredential';
 
 interface Result {
   ok: boolean;
@@ -122,25 +123,33 @@ export function RunCommand({ servers, snippet, close, reload, confirm }: Props) 
     setBusy(true);
     reset();
     try {
+      const call = (target: ServerItem) => apiFetch<Result>('/api/v1/snippets/' + snippet.id + '/run', {
+        method: 'POST',
+        body: JSON.stringify({
+          server_id: target.id,
+          expected_target: target.username + '@' + target.host + ':' + target.port,
+          confirmed: true,
+          expected_command: snippet.command,
+          variables: values,
+        }),
+      });
       const results = await Promise.all(
         selectedServers.map(async (target): Promise<HostRunOutcome> => {
           try {
-            const res = await apiFetch<Result>('/api/v1/snippets/' + snippet.id + '/run', {
-              method: 'POST',
-              body: JSON.stringify({
-                server_id: target.id,
-                expected_target: target.username + '@' + target.host + ':' + target.port,
-                confirmed: true,
-                expected_command: snippet.command,
-                variables: values,
-              }),
-            });
-            return { server: target, result: res };
+            return { server: target, result: await call(target) };
           } catch (e: any) {
-            return {
-              server: target,
-              error: e?.message || '未能确认执行结果，请核对远端状态后再重试。',
-            };
+            const message = e?.message || '未能确认执行结果，请核对远端状态后再重试。';
+            if (sessionCredentialNeeded(target, message)) {
+              const password = await promptSessionCredential(target, message);
+              if (password !== null) {
+                try {
+                  return { server: target, result: await call(target) };
+                } catch (retryError: any) {
+                  return { server: target, error: retryError?.message || message };
+                }
+              }
+            }
+            return { server: target, error: message };
           }
         }),
       );

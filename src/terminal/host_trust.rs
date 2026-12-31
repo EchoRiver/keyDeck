@@ -68,7 +68,7 @@ impl HostPrompt {
     }
 }
 
-pub(super) struct Review {
+pub(crate) struct Review {
     id: String,
     key: HostPrompt,
     decision: oneshot::Sender<bool>,
@@ -129,7 +129,7 @@ pub(crate) fn diagnostic(stderr: &str) -> Option<&'static str> {
     } else if text.contains("host key verification failed")
         || text.contains("you have requested strict checking")
     {
-        Some("SSH 主机身份未通过验证。请先在内置终端连接并核对指纹，确认无误后再操作。")
+        Some("SSH 主机身份未通过验证。请在当前操作中核对主机指纹，或通过内置终端确认主机身份后重试。")
     } else if text.contains("permission denied (") || text.contains("authentication failed") {
         Some("SSH 认证失败，请核对登录账号、密钥、密码和服务器允许的认证方式。")
     } else if text.contains("could not resolve hostname") {

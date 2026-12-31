@@ -28,17 +28,32 @@ const palettes = {
 export type Appearance = {
   palette: keyof typeof palettes;
   fontSize: number;
+  fontFamily: string;
   cursorStyle: 'block' | 'bar' | 'underline';
   cursorBlink: boolean;
 };
 
+export const fontChoices = [
+  { id: '"Cascadia Code", "JetBrains Mono", Consolas, "Courier New", monospace', name: 'Cascadia Code（默认）' },
+  { id: '"Cascadia Mono", Consolas, "Courier New", monospace', name: 'Cascadia Mono' },
+  { id: 'Consolas, "Courier New", monospace', name: 'Consolas' },
+  { id: '"JetBrains Mono", Consolas, monospace', name: 'JetBrains Mono' },
+];
+
 const storageKey = 'kd_terminal_appearance';
-const defaults: Appearance = { palette: 'ocean', fontSize: 14, cursorStyle: 'block', cursorBlink: true };
+const defaults: Appearance = {
+  palette: 'ocean',
+  fontSize: 14,
+  fontFamily: fontChoices[0].id,
+  cursorStyle: 'block',
+  cursorBlink: true,
+};
 
 function parseAppearance(value: Partial<Appearance>): Appearance {
   return {
     palette: value.palette && Object.prototype.hasOwnProperty.call(palettes, value.palette) ? value.palette : defaults.palette,
     fontSize: Number.isInteger(value.fontSize) ? Math.max(10, Math.min(28, value.fontSize!)) : defaults.fontSize,
+    fontFamily: fontChoices.some(choice => choice.id === value.fontFamily) ? value.fontFamily! : defaults.fontFamily,
     cursorStyle: value.cursorStyle === 'bar' || value.cursorStyle === 'underline' ? value.cursorStyle : 'block',
     cursorBlink: value.cursorBlink !== false,
   };

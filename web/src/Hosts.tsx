@@ -54,13 +54,20 @@ interface HostsProps {
   loading:boolean;
   recent:string[];
   color:(name:string)=>string;
+  batchUpdate:(ids:string[],patch:{group_name?:string;env?:string})=>void;
+  batchRemove:(ids:string[])=>void;
 }
 
 export function Hosts(p: HostsProps) {
   const [index, setIndex] = useState(-1);
   const [recentOnly,setRecentOnly] = useState(false);
   const [ctxMenu, setCtxMenu] = useState<{ server: ServerItem; x: number; y: number } | null>(null);
+  const [picked,setPicked] = useState<Set<string>>(new Set());
+  const [batchGroupOpen,setBatchGroupOpen] = useState(false);
+  const [batchGroup,setBatchGroup] = useState('');
   const items = recentOnly ? p.recent.flatMap(id => p.items.filter(s => s.id === id)) : p.items;
+  const pickedIds = items.filter(s => picked.has(s.id)).map(s => s.id);
+  const togglePick = (id:string) => setPicked(prev => { const next = new Set(prev); if (next.has(id)) next.delete(id); else next.add(id); return next; });
   const candidate = parseTarget(p.query);
   const target = items[index] ?? (items.length === 1 ? items[0] : undefined);
   useEffect(() => {setIndex(-1);}, [p.group,p.env,p.pinned,p.list,recentOnly,p.query]);
@@ -86,13 +93,13 @@ export function Hosts(p: HostsProps) {
   function clear() {setRecentOnly(false); p.clear();}
   const toggle = (active:boolean) => 'kd-toggle '+(active?'selected':'');
   return <div className="flex flex-col min-h-0 h-full text-[13px] bg-[#f5f7fa]">
-    <div className="px-6 py-5 bg-white border-b border-slate-200 space-y-4">
+    <div className="px-5 py-3 bg-white border-b border-slate-200 space-y-2.5">
       <div className="flex justify-between items-center gap-3">
         <div className="flex gap-2 items-baseline">
-          <h1 className="text-xl font-semibold tracking-tight">主机</h1>
+          <h1 className="text-lg font-semibold tracking-tight">主机</h1>
           <button className="text-slate-500 text-xs hover:text-blue-600" onClick={()=>p.openPicker()}>快速连接 ↗</button>
         </div>
-        <div className="flex gap-2">
+        <div className="flex gap-1.5">
           <button className="kd-action" title="刷新主机列表" onClick={p.retry}><RefreshCw size={15}/></button>
           <button className="kd-action" onClick={p.local}><Terminal size={15}/>本地终端</button>
           <button className="kd-action" onClick={p.importConfig}><Download size={15}/>导入 SSH 配置</button>
@@ -129,7 +136,7 @@ export function Hosts(p: HostsProps) {
       <div className="flex flex-wrap gap-1.5 items-center">
         <button className={toggle(all)} onClick={clear}>全部</button>
         <button className={toggle(p.pinned)} onClick={p.togglePin}><Star size={14}/>已置顶</button>
-        <button className={toggle(recentOnly)} onClick={()=>setRecentOnly(!recentOnly)} title="本次启动中打开过的主机"><Clock size={14}/>最近打开</button>
+        <button className={toggle(recentOnly)} onClick={()=>setRecentOnly(!recentOnly)} title="最近打开过的主机（本机保存）"><Clock size={14}/>最近打开</button>
         {!!p.groups.length && <span className="h-4 border-l border-slate-200 mx-1"/>}
         {p.groups.map(([g,n])=><div key={g} className="flex items-center">
           <button className={toggle(p.group===g)} onClick={()=>p.selectGroup(p.group===g?null:g)}>
@@ -139,7 +146,7 @@ export function Hosts(p: HostsProps) {
         </div>)}
       </div>
     </div>
-    <div className="p-6 overflow-y-auto flex-1">
+    <div className="p-5 overflow-y-auto flex-1">
       {p.error && <div role="alert" className="mb-4 p-3 rounded-lg bg-red-50 text-red-700">{p.error} <button className="underline" onClick={p.retry}>重试</button></div>}
       {p.loading ? <div className="text-slate-500">正在读取主机…</div> :
       !items.length ? !p.error && <div className="text-center py-16 border border-slate-200 bg-white rounded-xl">
@@ -156,6 +163,47 @@ export function Hosts(p: HostsProps) {
           {!all && <button className="text-blue-600" onClick={clear}>清除筛选</button>}
           <span className="ml-auto">{p.query && items.length>1?'↑ ↓ 选择目标，Enter 连接':'双击主机连接 · Ctrl + K 快速切换'}</span>
         </div>
+        {pickedIds.length > 0 && (
+          <div className="mb-3 flex flex-wrap items-center gap-2 rounded-xl border border-blue-200 bg-blue-50 px-3 py-2 text-xs text-blue-900">
+            <span className="font-semibold">已选 {pickedIds.length} 台</span>
+            <span className="relative">
+              <button type="button" className="kd-action" aria-expanded={batchGroupOpen} onClick={() => setBatchGroupOpen(v => !v)}>移动到分组…</button>
+              {batchGroupOpen && (
+                <form className="absolute left-0 top-full z-30 mt-1 w-56 rounded-xl border border-slate-200 bg-white p-2.5 shadow-xl space-y-2 text-slate-700"
+                  onSubmit={e => {
+                    e.preventDefault();
+                    const group = batchGroup.trim();
+                    if (!group) return;
+                    p.batchUpdate(pickedIds, { group_name: group });
+                    setPicked(new Set()); setBatchGroupOpen(false); setBatchGroup('');
+                  }}>
+                  <input autoFocus list="kd-batch-group-options" aria-label="批量移动分组" value={batchGroup}
+                    onChange={e => setBatchGroup(e.target.value)} placeholder="选择或输入分组名"
+                    className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs outline-none focus:border-[#1A85FF]" />
+                  <datalist id="kd-batch-group-options">
+                    {p.groups.map(([g]) => <option key={g} value={g} />)}
+                  </datalist>
+                  <div className="flex justify-end gap-1.5">
+                    <button type="button" className="kd-toggle" onClick={() => setBatchGroupOpen(false)}>取消</button>
+                    <button type="submit" className="kd-action primary" disabled={!batchGroup.trim()}>确定移动</button>
+                  </div>
+                </form>
+              )}
+            </span>
+            <select aria-label="批量设置环境" value="" className="rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs text-slate-700"
+              onChange={e => {
+                if (!e.target.value) return;
+                p.batchUpdate(pickedIds, { env: e.target.value });
+                setPicked(new Set());
+              }}>
+              <option value="">设置环境…</option>
+              {Object.entries(environment).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+            </select>
+            <button type="button" className="ml-auto text-slate-600 hover:text-slate-900" onClick={() => { setPicked(new Set()); setBatchGroupOpen(false); }}>取消选择</button>
+            <button type="button" className="px-2.5 py-1.5 rounded-lg bg-red-600 text-white hover:bg-red-700"
+              onClick={() => { p.batchRemove(pickedIds); setPicked(new Set()); }}>删除所选</button>
+          </div>
+        )}
         <div className={p.list?'bg-white rounded-xl border divide-y overflow-hidden':'grid gap-3 grid-cols-[repeat(auto-fill,minmax(270px,1fr))]'}>
           {items.map((s,i)=>{
             const selected=index>=0?index===i:p.selected===s.id;
@@ -164,6 +212,10 @@ export function Hosts(p: HostsProps) {
               onContextMenu={e=>{e.preventDefault();e.stopPropagation();p.select(s.id);setIndex(i);setCtxMenu({server:s,x:e.clientX,y:e.clientY});}}
               className={'bg-white cursor-pointer transition '+(p.list?'flex items-center gap-3 py-2 px-4 hover:bg-slate-50 ':'border border-slate-200 rounded-xl p-4 hover:border-blue-300 hover:shadow-sm ')+(selected?'ring-2 ring-inset ring-blue-500':'')}>
               <div className="flex items-center gap-3 min-w-0 flex-1">
+                <input type="checkbox" aria-label={'选择主机 '+s.name} checked={picked.has(s.id)}
+                  onClick={e=>e.stopPropagation()} onDoubleClick={e=>e.stopPropagation()}
+                  onChange={()=>togglePick(s.id)}
+                  className="shrink-0 accent-blue-600 cursor-pointer" />
                 <div style={{background:p.color(s.name)+'13',color:p.color(s.name)}} className="rounded-lg w-9 h-9 flex items-center justify-center shrink-0"><Server size={18}/></div>
                 <div className="min-w-0 flex-1">
                   <h3 className="font-semibold truncate text-[14px]" title={s.name}>{s.name}</h3>
@@ -252,7 +304,7 @@ interface PickerProps {
   add:(t?:Target)=>void;
   quick:(t:Target)=>void;
   copy:(s:SnippetItem)=>void;
-  actions:{label:string;run:()=>void}[];
+  actions:{label:string;keywords?:string[];run:()=>void}[];
 }
 
 export function SessionPicker(p:PickerProps) {
@@ -266,16 +318,16 @@ export function SessionPicker(p:PickerProps) {
     }).map(s=>({title:s.name, detail:endpoint(s), badge:p.recent.includes(s.id)?'最近打开':'SSH',run:()=>p.connect(s)})),
     ...(draft?.username?[{title:'临时 SSH 连接',detail:draft.username+'@'+draft.host+':'+draft.port,badge:'不保存',run:()=>p.quick(draft)}]:[]),
     ...(draft?[{title:'添加主机', detail:p.query, badge:'预填', run:()=>p.add(draft)}]:[]),
-    ...p.actions.filter(a=>a.label.toLowerCase().includes(q)).map(a=>({title:a.label,detail:'',badge:'操作',run:a.run})),
+    ...p.actions.filter(a=>[a.label,...(a.keywords||[])].join(' ').toLowerCase().includes(q)).map(a=>({title:a.label,detail:a.keywords?.slice(0,2).join(' · ')||'',badge:'操作',run:a.run})),
     ...p.snippets.filter(s=>q && (s.name+s.command).toLowerCase().includes(q)).map(s=>({title:s.name, detail:s.command,badge:'复制',run:()=>p.copy(s)}))
   ];
-  const current=index>=0?index:rows.length===1?0:-1;
+  const current=rows.length?Math.min(Math.max(index,0),rows.length-1):-1;
   function go(i:number){if(rows[i]) {p.close();rows[i].run();}}
   return <div className="fixed z-[90] inset-0 bg-slate-950/50 px-6 pt-[12vh]" onMouseDown={e=>{if(e.target===e.currentTarget)p.close();}}>
     <section role="dialog" aria-label="新建会话" className="max-w-xl bg-white rounded-2xl shadow-2xl mx-auto overflow-hidden">
       <div className="flex gap-3 items-center px-5 py-4 border-b text-slate-500">
         <Search size={18}/>
-        <input autoFocus value={p.query} placeholder="搜索主机、操作、命令，或输入 user@host:port"
+        <input autoFocus value={p.query} placeholder="搜索主机、操作、命令与设置，或输入 user@host:port"
           className="flex-1 outline-none text-sm text-slate-900" onChange={e=>{setIndex(-1);p.setQuery(e.target.value);}}
           onKeyDown={e=>{
             if(e.nativeEvent.isComposing)return;

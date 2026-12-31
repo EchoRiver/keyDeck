@@ -43,6 +43,13 @@ export function HostKeyReview({request, target, focused, decide}: {
     }, 500);
     return () => window.clearInterval(timer);
   }, [request.expiresAt]);
+  // 倒计时归零时自动按“取消”处理，避免指纹弹窗停留在 0 秒且无法继续
+  const expiredNotified = useRef(false);
+  useEffect(() => {
+    if (seconds > 0 || expiredNotified.current) return;
+    expiredNotified.current = true;
+    decide(request.id, false);
+  }, [seconds, request.id, decide]);
 
   return <div className="absolute inset-0 z-30 flex overflow-y-auto bg-slate-950/75 p-3">
     <section role="dialog" aria-label="核对主机指纹" className="m-auto w-full max-w-[490px] min-w-0 rounded-xl border border-slate-600 bg-[#102034] shadow-xl text-slate-200">

@@ -1,12 +1,14 @@
 import React,{useEffect,useRef,useState} from 'react';
-import {ArrowUp,ArrowUpRight,ArrowDownLeft,Eye,Folder,FolderOpen,File as FileIcon,HardDrive,Server,RefreshCw,Upload,Download,Pause,Play,X,Search,Unlink} from 'lucide-react';
+import {ArrowUp,ArrowUpRight,ArrowDownLeft,Eye,Folder,FolderOpen,FolderPlus,File as FileIcon,HardDrive,Server,RefreshCw,Upload,Download,Pause,Play,X,Search,Unlink,MoreHorizontal,Pencil,Trash2,Copy} from 'lucide-react';
 import {endpoint} from './Hosts';
 import {ServerPicker} from './ServerPicker';
 import {binding,readableError,type ServiceProps} from './serviceChannel';
 import {checkpoints,type Checkpoint} from './checkpoints';
 import {RecoveryCenter,human,outputFile} from './RecoveryCenter';
-import {listDirectory,transfer,type Directory,type Entry,type Task} from './transfers';
+import {listDirectory,transfer,remoteFileAction,type Directory,type Entry,type Task} from './transfers';
 import {apiFetch,apiFetchBlob,type ServerItem} from './api';
+import {HostKeyReview,type TrustRequest} from './HostKeyReview';
+import {promptSessionCredential,sessionCredentialNeeded} from './sessionCredential';
 
 const sorter=new Intl.Collator('zh',{numeric:true});
 const compare=(a:Entry,b:Entry)=>Number(b.kind==='dir')-Number(a.kind==='dir')||sorter.compare(a.name,b.name);
@@ -90,6 +92,43 @@ export function SftpManager({owner,recoveryOpen,showRecovery,onCount,focusFiles,
   const [saved,setSaved]=useState<Checkpoint[]>([]);
   const refreshId=useRef(0);
   const [storageError,setStorageError]=useState(false);
+  const [ctxMenu,setCtxMenu]=useState<{item:Entry;x:number;y:number}|null>(null);
+  const [renameDraft,setRenameDraft]=useState<{path:string;value:string}|null>(null);
+  const [mkdirDraft,setMkdirDraft]=useState<string|null>(null);
+  const [opBusy,setOpBusy]=useState(false);
+  const [hostKeyRequest,setHostKeyRequest]=useState<TrustRequest|null>(null);
+  // 多个并行操作（目录读取 / 多个传输）同时遇到未知主机时按队列逐个核对，避免后者覆盖前者
+  const hostKeyQueue=useRef<{request:TrustRequest;resolve:(allow:boolean)=>void}[]>([]);
+  const syncHostKey=()=>setHostKeyRequest(hostKeyQueue.current[0]?.request??null);
+  const confirmHostKey=React.useCallback((request:TrustRequest)=>new Promise<boolean>(resolve=>{
+    const q=hostKeyQueue.current;
+    if(q.some(item=>item.request.id===request.id))return;
+    q.push({request,resolve});
+    setHostKeyRequest(q[0].request);
+  }),[]);
+  function decideHostKey(id:string,allow:boolean){
+    const q=hostKeyQueue.current;
+    const index=q.findIndex(item=>item.request.id===id);
+    if(index<0)return;
+    const [item]=q.splice(index,1);
+    syncHostKey();
+    item.resolve(allow);
+  }
+  useEffect(()=>{
+    if(!ctxMenu)return;
+    const dismiss=()=>setCtxMenu(null);
+    const onKey=(e:KeyboardEvent)=>{if(e.key==='Escape')setCtxMenu(null);};
+    window.addEventListener('click',dismiss);
+    window.addEventListener('contextmenu',dismiss);
+    window.addEventListener('scroll',dismiss,true);
+    window.addEventListener('keydown',onKey);
+    return ()=>{
+      window.removeEventListener('click',dismiss);
+      window.removeEventListener('contextmenu',dismiss);
+      window.removeEventListener('scroll',dismiss,true);
+      window.removeEventListener('keydown',onKey);
+    };
+  },[ctxMenu]);
   const refresh=React.useCallback(async()=>{
     const id=++refreshId.current;
     try{
@@ -123,10 +162,21 @@ export function SftpManager({owner,recoveryOpen,showRecovery,onCount,focusFiles,
     const request=new AbortController();listing.current=request;
     setLoading(true);setError('');
     try{
-      const result=await listDirectory(server,value||'.',request.signal);
+      const result=await listDirectory(server,value||'.',request.signal,confirmHostKey);
       if(request.signal.aborted||shown.current!==target)return;
       setPath(result.path);setDirectory(result);setFilter('');
-    }catch(e){if(!request.signal.aborted)setError(readableError(e));}
+    }catch(e){
+      if(request.signal.aborted)return;
+      let message=readableError(e);
+      if(server&&sessionCredentialNeeded(server,message)){
+        setLoading(false);
+        const password=await promptSessionCredential(server,message);
+        if(request.signal.aborted)return;
+        if(password!==null){void read(value);return;}
+        message='未输入本次会话登录密码，已取消读取远程目录。';
+      }
+      if(!request.signal.aborted)setError(message);
+    }
     finally{if(listing.current===request)setLoading(false);}
   }
   async function loadLocalDir(targetPath:string,silent=false){
@@ -195,6 +245,31 @@ export function SftpManager({owner,recoveryOpen,showRecovery,onCount,focusFiles,
   function patch(id:number,change:Partial<Task>){
     setTasks(prev=>prev.map(t=>t.id===id?{...t,...change}:t));
   }
+  async function runRemoteOp(action:'mkdir'|'rename'|'remove',itemPath:string,target='',successMsg=''){
+    if(!server||opBusy)return;
+    setOpBusy(true);
+    try{
+      for(let attempt=0;attempt<2;attempt++){
+        try{
+          await remoteFileAction(server,action,itemPath,target,new AbortController().signal,confirmHostKey);
+          setCtxMenu(null);setRenameDraft(null);setMkdirDraft(null);
+          if(successMsg)notify(successMsg);
+          if(directory)await read(directory.path);
+          return;
+        }catch(e){
+          const message=readableError(e);
+          if(attempt===0&&sessionCredentialNeeded(server,message)){
+            const password=await promptSessionCredential(server,message);
+            if(password!==null)continue;
+          }
+          notify(message);
+          return;
+        }
+      }
+    }finally{
+      setOpBusy(false);
+    }
+  }
   function cancel(t:Task){
     const running=current.current;
     if(running?.id===t.id){running.abort.abort();running.wake?.();}
@@ -218,7 +293,7 @@ export function SftpManager({owner,recoveryOpen,showRecovery,onCount,focusFiles,
     let last=0, then=performance.now(), base=t.checkpoint?.offset||0, speed=0;
     let cp=t.checkpoint;
     let phase='';
-    transfer(t,{owner,checkpoint:value=>{cp=value;currentId.current=value.id;},signal:run.abort.signal,wait:async()=>{
+    transfer(t,{owner,onHostKey:confirmHostKey,checkpoint:value=>{cp=value;currentId.current=value.id;},signal:run.abort.signal,wait:async()=>{
       while(run.paused && !run.abort.signal.aborted)await new Promise<void>((resolve,reject)=>{
         const timer=window.setTimeout(()=>reject(new Error('暂停超过 10 分钟，已中止传输，请重新确认文件。')),600000);
         run.wake=()=>{window.clearTimeout(timer);run.wake=undefined;resolve();};
@@ -241,12 +316,22 @@ export function SftpManager({owner,recoveryOpen,showRecovery,onCount,focusFiles,
       patch(t.id,{state:'done',progress:t.size,speed:0,message:warning||(t.action==='download'&&!t.sink?'已交给浏览器保存':''),file:undefined,sink:undefined,checkpoint:undefined});
       if(t.action==='upload'&&binding(t.server)===shown.current){
         const name=t.path.split('/').pop()!;
-        setDirectory(d=>!d||d.path!==parent(t.path)||d.entries.some(e=>e.name===name)?d:
-          {...d,entries:[...d.entries,{kind:'file',name,size:t.size}]});
+        setDirectory(d=>{
+          if(!d||d.path!==parent(t.path))return d;
+          const rest=d.entries.filter(e=>e.name!==name);
+          return {...d,entries:[...rest,{kind:'file',name,size:t.size}]};
+        });
       }
-    }).catch(e=>{
+    }).catch(async e=>{
       const cancelled=run.abort.signal.aborted;
       const message=cancelled?'已中止本次传输。':readableError(e);
+      if(!cancelled&&sessionCredentialNeeded(t.server,message)){
+        const password=await promptSessionCredential(t.server,message);
+        if(password!==null){
+          patch(t.id,{state:'queued',checkpoint:cp,speed:0,progress:cp?.offset||0,message:'已输入本次会话密码，正在重试…'});
+          return;
+        }
+      }
       patch(t.id,{state:cancelled?'cancelled':'failed',checkpoint:cp,speed:0,progress:cp?.offset||0,
         message:message+(cp?' 已保留断点。':'')});
       if(!cancelled)notify('传输中断 · '+t.path.split('/').pop()+' · '+message);
@@ -263,15 +348,27 @@ export function SftpManager({owner,recoveryOpen,showRecovery,onCount,focusFiles,
     if(!directory||loading){notify('请先读取并确认远程目录。');return;}
     if(files.length>100){notify('一次最多添加 100 个文件');return;}
     if(path!==directory.path){notify('目录输入已更改，请按 Enter 读取新目录后再上传。');return;}
-    const names=new Set(directory.entries.map(e=>e.name));
+    const dirNames=new Set(directory.entries.filter(e=>e.kind==='dir').map(e=>e.name));
+    const existingFiles=new Set(directory.entries.filter(e=>e.kind!=='dir').map(e=>e.name));
     for(const t of tasks)if(busy(t)&&t.action==='upload'&&t.server.id===server.id&&parent(t.path)===directory.path)
-      names.add(t.path.split('/').pop()!);
+      existingFiles.add(t.path.split('/').pop()!);
+    const seen=new Set<string>();
     for(const file of files){
-      if(names.has(file.name)||!file.name||/[\/\\\x00-\x1f]/.test(file.name)){notify('文件名无效或已存在，未加入队列 · '+file.name);return;}
-      names.add(file.name);
+      if(!file.name||file.name==='.'||file.name==='..'||/[\/\\\x00-\x1f]/.test(file.name)){notify('文件名无效，未加入队列 · '+file.name);return;}
+      if(dirNames.has(file.name)){notify('远程目录中已有同名文件夹，请先重命名或删除 · '+file.name);return;}
+      if(seen.has(file.name)){notify('一次上传中存在重名文件，未加入队列 · '+file.name);return;}
+      seen.add(file.name);
     }
-    const batch=files.map(file=>({id:++serial.current,server,action:'upload' as const,file,path:join(path,file.name),size:file.size,state:'queued' as const,progress:0}));
-    ask({title:'确认上传 '+files.length+' 个文件',message:endpoint(server)+'\n'+path+'\n\n'+files.map(f=>f.name+' · '+human(f.size)).join('\n')+'\n\n同名文件不会覆盖。',confirmText:'加入传输队列',onConfirm:()=>setTasks(prev=>[...prev,...batch])});
+    const conflicts=files.filter(f=>existingFiles.has(f.name));
+    const push=()=>{
+      const batch=files.map(file=>({id:++serial.current,server,action:'upload' as const,file,path:join(path,file.name),size:file.size,state:'queued' as const,progress:0,overwrite:existingFiles.has(file.name)}));
+      setTasks(prev=>[...prev,...batch]);
+    };
+    if(conflicts.length){
+      ask({title:'覆盖 '+conflicts.length+' 个同名文件？',message:endpoint(server)+'\n'+path+'\n\n'+conflicts.map(f=>f.name+' · '+human(f.size)).join('\n')+'\n\n同名文件将被覆盖，原内容不可恢复。',danger:true,confirmText:'覆盖并上传',onConfirm:push});
+    }else{
+      ask({title:'确认上传 '+files.length+' 个文件',message:endpoint(server)+'\n'+path+'\n\n'+files.map(f=>f.name+' · '+human(f.size)).join('\n'),confirmText:'加入传输队列',onConfirm:push});
+    }
   }
   async function download(item:Entry){
     if(directory&&path!==directory.path){notify('请先按 Enter 确认当前远程目录。');return;}
@@ -323,7 +420,9 @@ export function SftpManager({owner,recoveryOpen,showRecovery,onCount,focusFiles,
     const reading=!remote&&Boolean(item.path&&localReadingPath===item.path);
     const disabled=reading||(!dir&&(item.kind!=='file'||(remote?item.size==null:!directory||loading)));
     const act=()=>{if(remote){if(dir)void read(join(directory!.path,item.name));else void download(item);}else void pickLocal(item);};
-    return <div key={(item.path||item.name)+':'+index} className="group flex items-center gap-2 h-[36px] border-b border-slate-100 text-xs px-3 hover:bg-blue-50/60">
+    return <div key={(item.path||item.name)+':'+index}
+      onContextMenu={remote&&directory?e=>{e.preventDefault();e.stopPropagation();setCtxMenu({item,x:e.clientX,y:e.clientY});}:undefined}
+      className="group flex items-center gap-2 h-[36px] border-b border-slate-100 text-xs px-3 hover:bg-blue-50/60">
       {dir?<Folder size={16} className="shrink-0 text-blue-500" fill="#dbeafe"/>:<FileIcon size={15} className="shrink-0 text-slate-400"/>}
       {dir?<button className="truncate text-left hover:text-blue-600 flex-1 min-w-0 font-medium text-slate-800" onClick={act}>{item.name}</button>:<span className="truncate flex-1 text-slate-700" title={item.path||item.name}>{item.name}</span>}
       {!dir&&item.modified&&<span className="text-slate-400 text-[11px] tabular-nums hidden xl:inline">{shortTime(item.modified)}</span>}
@@ -331,6 +430,12 @@ export function SftpManager({owner,recoveryOpen,showRecovery,onCount,focusFiles,
       {remote&&!dir&&item.kind==='file'&&onPreview&&server&&(
         <button className={icon} title={'只读预览 '+item.name} onClick={()=>onPreview(server,join(directory!.path,item.name))}>
           <Eye size={14}/>
+        </button>
+      )}
+      {remote&&directory&&(
+        <button className={icon} title={'更多操作 '+item.name}
+          onClick={e=>{e.stopPropagation();const r=e.currentTarget.getBoundingClientRect();setCtxMenu({item,x:Math.min(r.left,window.innerWidth-190),y:r.bottom+4});}}>
+          <MoreHorizontal size={14}/>
         </button>
       )}
       <button
@@ -493,6 +598,7 @@ export function SftpManager({owner,recoveryOpen,showRecovery,onCount,focusFiles,
           )}
         </div>
         <form className="flex items-center px-3 gap-1.5 py-2 border-b" onSubmit={e=>{e.preventDefault();void read(path);}}>
+          <button type="button" className={icon} title="新建文件夹" disabled={!directory||loading} onClick={()=>setMkdirDraft('')}><FolderPlus size={15}/></button>
           <button type="button" className={icon} title="远程上级目录" disabled={!directory||directory.path==='/'||loading} onClick={()=>read(parent(directory!.path))}><ArrowUp size={15}/></button>
           <input aria-label="远程目录" disabled={loading} className={field+' mono'} value={path} onChange={e=>setPath(e.target.value)} placeholder="输入远程目录，按 Enter 读取"/>
           <button className={icon} title="读取远程目录" disabled={loading}><RefreshCw size={15} className={loading?'animate-spin':''}/></button>
@@ -502,7 +608,7 @@ export function SftpManager({owner,recoveryOpen,showRecovery,onCount,focusFiles,
           {!directory?<div className="h-full grid place-content-center text-center text-slate-500 gap-3">
             <Server size={32} className="mx-auto text-blue-300"/>
             {loading?<button className="kd-toggle" onClick={()=>listing.current?.abort()}>取消读取</button>:<>
-            <span>首次使用请先在终端核对主机指纹</span>
+            <span>首次连接时会在此处核对主机指纹</span>
             <button className="kd-action primary justify-center" onClick={()=>read(path)}>连接并读取远程目录</button></>}
           </div>:remoteRows.length?<FileRows key={directory.path+filter} items={remoteRows} remote row={row}/>:<div className="py-12 text-center text-slate-400">{filter?'无匹配项':'目录为空，可将文件拖到这里'}</div>}
         </div>
@@ -538,5 +644,95 @@ export function SftpManager({owner,recoveryOpen,showRecovery,onCount,focusFiles,
         </div>)}
       </div>
     </section>
+    {ctxMenu&&server&&directory&&(()=>{
+      const item=ctxMenu.item;
+      const full=join(directory.path,item.name);
+      const close=()=>setCtxMenu(null);
+      const remove=()=>{close();ask({
+        title:'删除'+(item.kind==='dir'?'远程文件夹':'远程文件'),
+        message:endpoint(server)+'\n'+full+'\n\n'+(item.kind==='dir'?'仅空文件夹可删除；删除后不可恢复。':'删除后不可恢复。'),
+        danger:true,confirmText:'删除',
+        onConfirm:()=>runRemoteOp('remove',full,'','已删除 '+item.name),
+      });};
+      return <div role="menu" aria-label={'远程文件操作 '+item.name} onClick={e=>e.stopPropagation()}
+        style={{left:Math.max(8,Math.min(ctxMenu.x,window.innerWidth-196)),top:Math.max(8,Math.min(ctxMenu.y,window.innerHeight-260))}}
+        className="fixed z-50 w-44 bg-white border border-slate-200 rounded-xl shadow-xl py-1 text-xs text-slate-700">
+        {item.kind==='file'&&onPreview&&(
+          <button type="button" role="menuitem" className="w-full px-3 py-1.5 text-left hover:bg-slate-100 flex items-center gap-2" onClick={()=>{close();onPreview(server,full);}}>
+            <Eye size={14} className="text-slate-400"/>只读预览
+          </button>
+        )}
+        {item.kind==='file'&&(
+          <button type="button" role="menuitem" className="w-full px-3 py-1.5 text-left hover:bg-slate-100 flex items-center gap-2" onClick={()=>{close();void download(item);}}>
+            <Download size={14} className="text-slate-400"/>下载
+          </button>
+        )}
+        <button type="button" role="menuitem" className="w-full px-3 py-1.5 text-left hover:bg-slate-100 flex items-center gap-2"
+          onClick={()=>{close();void navigator.clipboard.writeText(full).then(()=>notify('已复制远程路径')).catch(()=>notify('无法写入剪贴板，请手动复制'));}}>
+          <Copy size={14} className="text-slate-400"/>复制路径
+        </button>
+        <div className="my-1 border-t border-slate-100"/>
+        <button type="button" role="menuitem" className="w-full px-3 py-1.5 text-left hover:bg-slate-100 flex items-center gap-2"
+          onClick={()=>{close();setRenameDraft({path:full,value:item.name});}}>
+          <Pencil size={14} className="text-slate-400"/>重命名
+        </button>
+        <button type="button" role="menuitem" className="w-full px-3 py-1.5 text-left hover:bg-red-50 text-red-600 flex items-center gap-2" onClick={remove}>
+          <Trash2 size={14}/>删除
+        </button>
+      </div>;
+    })()}
+    {renameDraft&&(
+      <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4" onMouseDown={e=>{if(e.target===e.currentTarget&&!opBusy)setRenameDraft(null);}}>
+        <form className="w-full max-w-sm bg-white rounded-xl p-5 space-y-3 shadow-xl text-xs"
+          onSubmit={e=>{
+            e.preventDefault();
+            const name=renameDraft.value.trim();
+            if(!name||name==='.'||name==='..'||/[\/\\\x00-\x1f]/.test(name)){notify('名称不能为空，且不能包含斜杠或控制字符');return;}
+            if(name===renameDraft.path.split('/').pop()){setRenameDraft(null);return;}
+            void runRemoteOp('rename',renameDraft.path,join(parent(renameDraft.path),name),'已重命名为 '+name);
+          }}>
+          <div className="flex items-center justify-between">
+            <span className="text-sm font-semibold text-slate-900">重命名远程项目</span>
+            <button type="button" title="关闭" disabled={opBusy} onClick={()=>setRenameDraft(null)} className="text-slate-400 hover:text-slate-600"><X size={15}/></button>
+          </div>
+          <p className="mono text-[11px] text-slate-500 break-all">{renameDraft.path}</p>
+          <input autoFocus aria-label="新名称" disabled={opBusy} className={field} value={renameDraft.value}
+            onChange={e=>setRenameDraft({...renameDraft,value:e.target.value})} placeholder="输入新的文件或文件夹名称"/>
+          <p className="text-slate-400 leading-5">仅在当前目录内重命名，不会覆盖已有同名项目。</p>
+          <div className="flex justify-end gap-2">
+            <button type="button" className="kd-action" disabled={opBusy} onClick={()=>setRenameDraft(null)}>取消</button>
+            <button type="submit" className="kd-action primary" disabled={opBusy}>{opBusy?'处理中…':'保存并重命名'}</button>
+          </div>
+        </form>
+      </div>
+    )}
+    {mkdirDraft!==null&&directory&&(
+      <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4" onMouseDown={e=>{if(e.target===e.currentTarget&&!opBusy)setMkdirDraft(null);}}>
+        <form className="w-full max-w-sm bg-white rounded-xl p-5 space-y-3 shadow-xl text-xs"
+          onSubmit={e=>{
+            e.preventDefault();
+            const name=mkdirDraft.trim();
+            if(!name||name==='.'||name==='..'||/[\/\\\x00-\x1f]/.test(name)){notify('文件夹名称不能为空，且不能包含斜杠或控制字符');return;}
+            void runRemoteOp('mkdir',join(directory.path,name),'','已创建文件夹 '+name);
+          }}>
+          <div className="flex items-center justify-between">
+            <span className="text-sm font-semibold text-slate-900">新建远程文件夹</span>
+            <button type="button" title="关闭" disabled={opBusy} onClick={()=>setMkdirDraft(null)} className="text-slate-400 hover:text-slate-600"><X size={15}/></button>
+          </div>
+          <p className="mono text-[11px] text-slate-500 break-all">位置：{directory.path}</p>
+          <input autoFocus aria-label="文件夹名称" disabled={opBusy} className={field} value={mkdirDraft}
+            onChange={e=>setMkdirDraft(e.target.value)} placeholder="例如：backup-2026"/>
+          <div className="flex justify-end gap-2">
+            <button type="button" className="kd-action" disabled={opBusy} onClick={()=>setMkdirDraft(null)}>取消</button>
+            <button type="submit" className="kd-action primary" disabled={opBusy}>{opBusy?'处理中…':'创建文件夹'}</button>
+          </div>
+        </form>
+      </div>
+    )}
+    {hostKeyRequest&&(
+      <div className="fixed inset-0 z-[95]">
+        <HostKeyReview key={hostKeyRequest.id} request={hostKeyRequest} target={'SFTP · '+hostKeyRequest.key.host} focused decide={decideHostKey}/>
+      </div>
+    )}
   </div>;
 }

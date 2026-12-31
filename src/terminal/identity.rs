@@ -11,10 +11,12 @@ use portable_pty::CommandBuilder;
 use rusqlite::{params, Connection, OptionalExtension};
 use ssh_key::{Algorithm, HashAlg, LineEnding, PrivateKey};
 use std::{
+    collections::HashMap,
     ffi::OsString,
     io::{self, IsTerminal, Read, Write},
     net::{Ipv4Addr, SocketAddrV4, TcpStream},
-    time::Duration,
+    sync::{Mutex, OnceLock},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tempfile::NamedTempFile;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -36,11 +38,19 @@ pub fn handle_askpass() {
 
 fn answer_prompt(spec: &str, prompt: &str) -> io::Result<()> {
     let trust = HostPrompt::parse(prompt).is_some();
-    if io::stdout().is_terminal()
-        || prompt.is_empty()
-        || std::env::var_os("SSH_ASKPASS_PROMPT").is_some_and(|v| v != "confirm" || !trust)
-    {
+    if io::stdout().is_terminal() || prompt.is_empty() {
         return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    if let Some(kind) = std::env::var_os("SSH_ASKPASS_PROMPT") {
+        let kind = kind.to_string_lossy();
+        let valid = if trust {
+            kind == "confirm"
+        } else {
+            kind.is_empty() || kind == "none"
+        };
+        if !valid {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
     }
     let (port, nonce) = spec.split_once(':').ok_or(io::ErrorKind::InvalidInput)?;
     let port = port.parse().map_err(|_| io::ErrorKind::InvalidInput)?;
@@ -68,6 +78,37 @@ fn answer_prompt(spec: &str, prompt: &str) -> io::Result<()> {
     pipe.flush()
 }
 
+/// 认证过程中由服务器经 keyboard-interactive 发起的额外问答（如 OTP / 二次验证）
+pub(crate) struct AuthPrompt {
+    id: String,
+    prompt: String,
+    answer: tokio::sync::oneshot::Sender<String>,
+}
+
+impl AuthPrompt {
+    pub(crate) fn message(&self) -> String {
+        serde_json::json!({"type":"auth_prompt","id":self.id,"prompt":self.prompt}).to_string()
+    }
+
+    pub(crate) fn answer(pending: &mut Option<Self>, id: &str, value: String) {
+        if pending.as_ref().is_some_and(|item| item.id == id) {
+            if let Some(item) = pending.take() {
+                let _ = item.answer.send(value);
+            }
+        }
+    }
+}
+
+fn clean_prompt(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(200)
+        .collect()
+}
+
 struct Prompts {
     destination: String,
     password: Option<String>,
@@ -86,33 +127,48 @@ impl Prompts {
 
     fn take(&mut self, prompt: &str) -> Option<String> {
         let prompt = prompt.trim();
-        if prompt.strip_suffix("'s password:").is_some_and(|target| {
-            let Some((requested_user, requested_host)) = target.rsplit_once('@') else {
-                return false;
-            };
-            let Some((username, host)) = self.destination.rsplit_once('@') else {
-                return false;
-            };
-            requested_user == username && requested_host.eq_ignore_ascii_case(host)
-        }) {
-            return self.password.take();
+        if let Some(target) = prompt.strip_suffix("'s password:") {
+            let matched = target
+                .rsplit_once('@')
+                .zip(self.destination.rsplit_once('@'))
+                .is_some_and(|((requested_user, requested_host), (username, host))| {
+                    requested_user == username && requested_host.eq_ignore_ascii_case(host)
+                });
+            return if matched { self.password.take() } else { None };
         }
-        let path = prompt
-            .strip_prefix("Enter passphrase for key '")?
-            .strip_suffix("':")?;
-        let expected = self.key_file.as_ref()?.path().to_str()?;
-        let normalized = |value: &str| {
-            if cfg!(windows) {
-                value
-                    .trim_start_matches(r"\\?\")
-                    .replace('\\', "/")
-                    .to_ascii_lowercase()
-            } else {
-                value.to_owned()
+        if let Some(path) = prompt
+            .strip_prefix("Enter passphrase for key '")
+            .and_then(|value| value.strip_suffix("':"))
+        {
+            let Some(expected) = self.key_file.as_ref().and_then(|file| file.path().to_str()) else {
+                return None;
+            };
+            let normalized = |value: &str| {
+                if cfg!(windows) {
+                    value
+                        .trim_start_matches(r"\\?\")
+                        .replace('\\', "/")
+                        .to_ascii_lowercase()
+                } else {
+                    value.to_owned()
+                }
+            };
+            if normalized(path) == normalized(expected) {
+                return self.key_password.take();
             }
-        };
-        if normalized(path) == normalized(expected) {
-            return self.key_password.take();
+            return None;
+        }
+        // 键盘交互式认证常见的通用密码提问（例如 "Password:"），只在不会误答验证码时使用已保存密码
+        let lower = prompt.to_ascii_lowercase();
+        if (lower == "password:" || lower.ends_with(" password:"))
+            && !lower.contains("new")
+            && !lower.contains("verification")
+            && !lower.contains("code")
+            && !lower.contains("otp")
+            && !lower.contains("one-time")
+            && !lower.contains("one time")
+        {
+            return self.password.take();
         }
         None
     }
@@ -124,8 +180,9 @@ impl Prompts {
         listener: tokio::net::TcpListener,
         nonce: String,
         trust: Option<mpsc::Sender<Review>>,
+        ask: Option<mpsc::Sender<AuthPrompt>>,
     ) {
-        while self.password.is_some() || self.key_password.is_some() {
+        loop {
             let Ok((mut socket, _)) = listener.accept().await else {
                 return;
             };
@@ -154,6 +211,24 @@ impl Prompts {
                 "yes".to_string()
             } else if let Some(answer) = self.take(&prompt) {
                 answer
+            } else if let Some(tx) = ask.as_ref() {
+                let prompt_text = clean_prompt(&prompt);
+                if prompt_text.is_empty() {
+                    continue;
+                }
+                let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+                let item = AuthPrompt {
+                    id: random_token(18),
+                    prompt: prompt_text,
+                    answer: reply_tx,
+                };
+                if tx.send(item).await.is_err() {
+                    return;
+                }
+                match tokio::time::timeout(REVIEW_TIMEOUT, reply_rx).await {
+                    Ok(Ok(value)) => value,
+                    _ => return,
+                }
             } else {
                 continue;
             };
@@ -162,10 +237,6 @@ impl Prompts {
                 socket.shutdown().await
             })
             .await;
-        }
-        drop(listener);
-        if self.key_file.is_some() {
-            std::future::pending::<()>().await;
         }
     }
 }
@@ -195,6 +266,75 @@ pub(crate) fn validate_target(
         return Err("跳板机地址无效，请使用 user@host:port 格式".into());
     }
     Ok(())
+}
+
+const SESSION_AUTH_TTL_SECS: u64 = 4 * 3600;
+/// 临时密码绑定到具体连接目标（账号 / 主机 / 端口 / 跳板机），改动主机配置后旧密码不会发给新目标。
+static SESSION_PASSWORDS: OnceLock<Mutex<HashMap<String, (String, u64, String)>>> = OnceLock::new();
+
+fn now_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn session_binding(server: &ServerView) -> String {
+    format!(
+        "{}@{}:{}|{}",
+        server.username,
+        server.host,
+        server.port,
+        server.proxy_jump.as_deref().unwrap_or("")
+    )
+}
+
+/// 仅本次应用运行期间有效的临时登录密码；密文保存在内存中，不写入数据库。
+pub(crate) fn set_session_password(
+    state: &AppState,
+    server: &ServerView,
+    password: &str,
+) -> Result<u64, String> {
+    if password.is_empty() {
+        return Err("请输入本次会话使用的登录密码".into());
+    }
+    validate_secret(password)?;
+    let encrypted = state
+        .crypto
+        .encrypt(password)
+        .map_err(|_| "无法加密临时凭据".to_string())?;
+    let expires_at = now_epoch_secs() + SESSION_AUTH_TTL_SECS;
+    let map = SESSION_PASSWORDS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map
+        .lock()
+        .map_err(|_| "本机凭据缓存暂时不可用".to_string())?;
+    let now = now_epoch_secs();
+    guard.retain(|_, (_, exp, _)| *exp > now);
+    guard.insert(
+        server.id.clone(),
+        (encrypted, expires_at, session_binding(server)),
+    );
+    Ok(expires_at)
+}
+
+pub(crate) fn clear_session_password(server_id: &str) {
+    if let Some(map) = SESSION_PASSWORDS.get() {
+        if let Ok(mut guard) = map.lock() {
+            guard.remove(server_id);
+        }
+    }
+}
+
+fn session_password(state: &AppState, server: &ServerView) -> Option<String> {
+    let map = SESSION_PASSWORDS.get()?;
+    let mut guard = map.lock().ok()?;
+    let now = now_epoch_secs();
+    let (encrypted, expires_at, binding) = guard.get(&server.id)?.clone();
+    if expires_at <= now || binding != session_binding(server) {
+        guard.remove(&server.id);
+        return None;
+    }
+    state.crypto.decrypt(&encrypted).ok()
 }
 
 pub(crate) fn validate_secret(password: &str) -> Result<(), String> {
@@ -298,6 +438,7 @@ pub(crate) struct Login {
     master_env: String,
     env: Vec<(&'static str, OsString)>,
     responder: Option<tokio::task::JoinHandle<()>>,
+    debug_log: Option<NamedTempFile>,
 }
 
 impl Drop for Login {
@@ -313,6 +454,7 @@ fn ssh_args(
     path: Option<&str>,
     batch: bool,
     review: bool,
+    debug_log: Option<&str>,
 ) -> Result<Vec<String>, String> {
     validate_target(
         &server.host,
@@ -322,8 +464,8 @@ fn ssh_args(
     )?;
     let preferred = match server.auth_type.as_str() {
         "key" | "key_only" => "publickey",
-        "password" | "password_only" => "password",
-        "both" | "key_and_password" => "publickey,password",
+        "password" | "password_only" => "password,keyboard-interactive",
+        "both" | "key_and_password" => "publickey,password,keyboard-interactive",
         _ => return Err("不支持的 SSH 认证方式，请重新选择".into()),
     };
     let mut args = vec![
@@ -344,7 +486,7 @@ fn ssh_args(
     if batch {
         args.push("-oBatchMode=yes".into());
     }
-    if preferred == "password" {
+    if !preferred.contains("publickey") {
         args.push("-oPubkeyAuthentication=no".into());
     } else if let Some(p) = path {
         args.extend([
@@ -359,6 +501,9 @@ fn ssh_args(
     }
     if let Some(jump) = &server.proxy_jump {
         args.extend(["-J".into(), jump.clone()]);
+    }
+    if let Some(log) = debug_log {
+        args.extend(["-v".into(), "-E".into(), log.to_string()]);
     }
     args.extend([
         "-p".into(),
@@ -376,15 +521,26 @@ impl Login {
         server: &ServerView,
         interactive: bool,
     ) -> Result<Self, String> {
-        Self::prepare(state, server, interactive, None).await
+        Self::prepare(state, server, interactive, None, None).await
+    }
+
+    /// 用于后台服务（SFTP / 端口转发）：遇到未知主机指纹时通过 askpass 向界面发起核对
+    pub async fn resolve_with_trust(
+        state: &AppState,
+        server: &ServerView,
+        interactive: bool,
+        trust: mpsc::Sender<Review>,
+    ) -> Result<Self, String> {
+        Self::prepare(state, server, interactive, Some(trust), None).await
     }
 
     pub(super) async fn for_terminal(
         state: &AppState,
         server: &ServerView,
         trust: mpsc::Sender<Review>,
+        ask: mpsc::Sender<AuthPrompt>,
     ) -> Result<Self, String> {
-        Self::prepare(state, server, true, Some(trust)).await
+        Self::prepare(state, server, true, Some(trust), Some(ask)).await
     }
 
     async fn prepare(
@@ -392,6 +548,7 @@ impl Login {
         server: &ServerView,
         interactive: bool,
         trust: Option<mpsc::Sender<Review>>,
+        ask_prompts: Option<mpsc::Sender<AuthPrompt>>,
     ) -> Result<Self, String> {
         let by_key = !matches!(server.auth_type.as_str(), "password" | "password_only");
         let by_password = !matches!(server.auth_type.as_str(), "key" | "key_only");
@@ -411,7 +568,14 @@ impl Login {
                         .decrypt(&ct)
                         .map_err(|_| "无法解密登录密码，请重新保存")
                 })
-                .transpose()?;
+                .transpose()?
+                .or_else(|| {
+                    if !interactive && by_password {
+                        session_password(state, server)
+                    } else {
+                        None
+                    }
+                });
             if let Some(pw) = &password {
                 validate_secret(pw)?;
             }
@@ -447,19 +611,32 @@ impl Login {
             None if by_key => server.identity_file_path.as_deref(),
             None => None,
         };
-        let ask = prompts.password.is_some() || prompts.key_password.is_some();
+        let trust_askpass = !interactive && trust.is_some();
+        let need_askpass = prompts.password.is_some() || prompts.key_password.is_some() || trust_askpass;
+        // 仅交互式终端附加调试日志（写入临时文件，不进入终端输出），用于判断 SSH 认证结果
+        let debug_log = if interactive && trust.is_some() {
+            NamedTempFile::new().ok()
+        } else {
+            None
+        };
+        let debug_log_arg = debug_log
+            .as_ref()
+            .and_then(|file| file.path().to_str())
+            .map(str::to_owned);
         let mut login = Self {
             args: ssh_args(
                 server,
                 path,
-                !interactive && !ask,
-                trust.is_some() || (interactive && !ask),
+                !interactive && !need_askpass,
+                trust.is_some() || (interactive && !need_askpass),
+                debug_log_arg.as_deref(),
             )?,
             master_env: state.config.security.master_key_env.clone(),
             env: Vec::new(),
             responder: None,
+            debug_log,
         };
-        if ask {
+        if need_askpass {
             let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
                 .await
                 .map_err(|_| "无法启动本地认证通道")?;
@@ -474,10 +651,11 @@ impl Login {
                 ("SSH_ASKPASS_REQUIRE", "force".into()),
                 (ASKPASS_ENV, format!("{port}:{nonce}").into()),
             ];
+            let lifetime = if interactive { 600 } else { 150 };
             login.responder = Some(tokio::spawn(async move {
                 let _ = tokio::time::timeout(
-                    Duration::from_secs(150),
-                    prompts.serve(listener, nonce, trust),
+                    Duration::from_secs(lifetime),
+                    prompts.serve(listener, nonce, trust, ask_prompts),
                 )
                 .await;
             }));
@@ -493,6 +671,12 @@ impl Login {
         for (name, value) in &self.env {
             cmd.env(name, value);
         }
+    }
+
+    pub fn debug_log_path(&self) -> Option<std::path::PathBuf> {
+        self.debug_log
+            .as_ref()
+            .map(|file| file.path().to_path_buf())
     }
 
     pub fn apply_process(&self, cmd: &mut tokio::process::Command) {

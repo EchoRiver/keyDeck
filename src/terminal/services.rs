@@ -1,6 +1,6 @@
 use super::*;
 use crate::api::{ApiResult, ServerView};
-use anyhow::{anyhow, ensure, Result};
+use anyhow::{anyhow, bail, ensure, Result};
 use std::{process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, BufReader},
@@ -23,6 +23,10 @@ struct Request {
     size: u64,
     #[serde(default)]
     checkpoint: Option<sftp::Checkpoint>,
+    #[serde(default)]
+    target: String,
+    #[serde(default)]
+    overwrite: bool,
     #[serde(default)]
     listen: u16,
     #[serde(default)]
@@ -138,6 +142,109 @@ async fn event(ws: &mut WebSocket, value: serde_json::Value) -> Result<()> {
     Ok(())
 }
 
+async fn host_key_known(state: &AppState, s: &ServerView) -> bool {
+    let name = crate::api::known_hosts::lookup_name(&s.host, s.port);
+    matches!(
+        timeout(
+            Duration::from_secs(4),
+            crate::api::known_hosts::search_local(&name, &state.config.security.master_key_env)
+        )
+        .await,
+        Ok(Ok((records, _))) if !records.is_empty()
+    )
+}
+
+/// 首次操作某台主机时先单独完成主机指纹核对，确认后 OpenSSH 会写入 known_hosts。
+async fn approve_host_key(ws: &mut WebSocket, state: &AppState, s: &ServerView) -> Result<()> {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let login = identity::Login::resolve_with_trust(state, s, false, tx)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    let mut cmd = Command::new("ssh");
+    login.apply_process(&mut cmd);
+    cmd.arg("exit");
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    cmd.creation_flags(0x08000000);
+    let mut child = cmd.spawn().map_err(|_| anyhow!("无法启动本机 OpenSSH"))?;
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    let mut pending: Option<host_trust::Review> = None;
+    let mut trust_open = true;
+    let mut err_tail = String::new();
+    let deadline = tokio::time::sleep(Duration::from_secs(100));
+    tokio::pin!(deadline);
+    let outcome: Result<()> = async {
+        loop {
+            tokio::select! {
+                _ = &mut deadline => bail!("等待主机指纹核对超时，请重试。"),
+                review = rx.recv(), if trust_open => {
+                    match review {
+                        Some(review) => {
+                            if pending.is_some() { bail!("主机指纹请求异常，请重试。"); }
+                            timeout(Duration::from_secs(15), ws.send(Message::Text(review.message()))).await??;
+                            pending = Some(review);
+                        }
+                        None => { trust_open = false; }
+                    }
+                }
+                msg = ws.recv() => match msg {
+                    Some(Ok(Message::Text(text))) => {
+                        let mut answered = false;
+                        if pending.is_some() {
+                            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+                                let kind = value["type"].as_str().unwrap_or("");
+                                if (kind == "host_key_accept" || kind == "host_key_reject")
+                                    && value["data"].is_string()
+                                {
+                                    host_trust::Review::answer(
+                                        &mut pending,
+                                        value["data"].as_str().unwrap_or(""),
+                                        kind == "host_key_accept",
+                                    );
+                                    answered = true;
+                                }
+                            }
+                        }
+                        if !answered { bail!("操作已取消"); }
+                    }
+                    Some(Ok(Message::Close(_))) | None => bail!("操作已取消"),
+                    Some(Ok(_)) => continue,
+                    Some(Err(_)) => bail!("连接已中断"),
+                },
+                line = lines.next_line() => match line {
+                    Ok(Some(line)) => {
+                        err_tail.push_str(&line);
+                        err_tail.push('\n');
+                        if err_tail.len() > 16384 {
+                            let cut = err_tail.len() - 8192;
+                            err_tail.drain(..cut);
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => return Err(anyhow::Error::new(e)),
+                },
+            }
+        }
+        let status = child.wait().await?;
+        if !status.success() {
+            // 主机密钥在认证之前就已由 OpenSSH 接受并写入 known_hosts；
+            // 受限账号（如仅 SFTP）或预检登录失败不应阻断后续实际 SFTP / 转发操作。
+            if host_key_known(state, s).await {
+                return Ok(());
+            }
+            let reason = host_trust::diagnostic(&err_tail)
+                .unwrap_or("SSH 连接预检失败，请核对主机凭据、网络与指纹。");
+            bail!("{reason}");
+        }
+        Ok(())
+    }
+    .await;
+    let _ = child.kill().await;
+    outcome
+}
+
 async fn serve(
     ws: &mut WebSocket,
     state: &AppState,
@@ -160,6 +267,10 @@ async fn serve(
     let login = identity::Login::resolve(state, s, false)
         .await
         .map_err(anyhow::Error::msg)?;
+    // 未知主机：先在当前 SFTP/转发通道内完成指纹核对，再继续原操作
+    if !host_key_known(state, s).await {
+        approve_host_key(ws, state, s).await?;
+    }
     let mut cmd = Command::new("ssh");
     cmd.kill_on_drop(true)
         .args([

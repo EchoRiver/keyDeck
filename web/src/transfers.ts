@@ -1,6 +1,9 @@
 import { serviceSocket,identity } from './serviceChannel';
 import {type Checkpoint,WINDOW,createCheckpoint,dropCheckpoint,commitBlock,readRecord,publish,samples,save,targetKey,verifyUpload,usable} from './checkpoints';
 import type { ServerItem } from './api';
+import { parseRequest, type TrustRequest } from './HostKeyReview';
+
+export type HostKeyConfirm = (request: TrustRequest) => Promise<boolean>;
 
 export interface Entry { name:string; kind:'file'|'dir'|'link'|'other'; size:number|null; modified?:number }
 export interface Directory {path:string; entries:Entry[]; omitted:number}
@@ -8,17 +11,19 @@ export type Task = {
   id:number; action:'upload'|'download'; server:ServerItem; path:string; size:number; file?:File;
   sink?:FileSystemFileHandle; state:'queued'|'running'|'paused'|'failed'|'done'|'cancelled';
   progress:number; message?:string; checkpoint?:Checkpoint; modified?:number; speed?:number;
+  overwrite?:boolean;
 };
 
 type Control = {
   owner:number; signal:AbortSignal;wait:()=>Promise<void>;
   progress:(bytes:number,stage?:string)=>void; checkpoint:(value:Checkpoint)=>void;
+  onHostKey?:HostKeyConfirm;
 };
 export class Interrupted extends Error {}
 const cancelled = () => new Error('已取消传输');
 type Event = {type:string;offset?:number;modified?:number;stage?:string;transient?:boolean;message?:string;bytes?:number;size?:number} & Directory;
 
-async function channel(server:ServerItem,params:object,signal:AbortSignal){
+async function channel(server:ServerItem,params:object,signal:AbortSignal,onHostKey?:HostKeyConfirm){
   const ws=await serviceSocket(server,'sftp');
   let failed:Error|undefined;
   let notify:(()=>void)|undefined;
@@ -31,10 +36,29 @@ async function channel(server:ServerItem,params:object,signal:AbortSignal){
     if(signal.aborted||failed||ws.readyState!==WebSocket.OPEN)return;
     ws.send(JSON.stringify({...identity(server),...params,confirmed:true}));
   };
+  const answerHostKey=async(payload:unknown)=>{
+    const request=parseRequest(payload);
+    if(!request||!onHostKey){
+      stop(new Error('主机指纹请求无效，或当前界面无法完成核对'));
+      ws.close();
+      return;
+    }
+    let allow=false;
+    try{allow=await onHostKey(request);}catch{allow=false;}
+    if(ws.readyState!==WebSocket.OPEN)return;
+    ws.send(JSON.stringify({type:allow?'host_key_accept':'host_key_reject',data:request.id}));
+  };
   ws.onmessage=e=>{
     try {
-      if(queue.length>4) throw new Error();
-      queue.push(e.data instanceof ArrayBuffer ? e.data : JSON.parse(e.data));
+      if(e.data instanceof ArrayBuffer){
+        if(queue.length>4) throw new Error();
+        queue.push(e.data);
+      }else{
+        const parsed=JSON.parse(e.data);
+        if(parsed&&parsed.type==='host_key'){void answerHostKey(parsed);return;}
+        if(queue.length>4) throw new Error();
+        queue.push(parsed);
+      }
       notify?.();
     } catch{stop(new Error('无法解析传输响应'));ws.close();}
   };
@@ -45,7 +69,7 @@ async function channel(server:ServerItem,params:object,signal:AbortSignal){
     next:async():Promise<Event|ArrayBuffer>=>{
       if(!queue.length && !failed) {
         await new Promise<void>(resolve=>{
-          const timer=window.setTimeout(()=>stop(new Interrupted('等待传输响应超时，请检查远端状态')),60000);
+          const timer=window.setTimeout(()=>stop(new Interrupted('等待传输响应超时，请检查远端状态')),120000);
           notify=()=>{window.clearTimeout(timer);notify=undefined;resolve();};
         });
       }
@@ -62,8 +86,8 @@ async function channel(server:ServerItem,params:object,signal:AbortSignal){
   };
 }
 
-export async function listDirectory(server:ServerItem,path:string,signal:AbortSignal):Promise<Directory>{
-  const io=await channel(server,{action:'list',path},signal);
+export async function listDirectory(server:ServerItem,path:string,signal:AbortSignal,onHostKey?:HostKeyConfirm):Promise<Directory>{
+  const io=await channel(server,{action:'list',path},signal,onHostKey);
   try{
     const msg=await io.next();
     if(msg instanceof ArrayBuffer||msg.type!=='directory'||!Array.isArray(msg.entries))throw new Error('目录响应异常');
@@ -73,14 +97,30 @@ export async function listDirectory(server:ServerItem,path:string,signal:AbortSi
   }finally{io.close();}
 }
 
+export async function remoteFileAction(
+  server:ServerItem,
+  action:'mkdir'|'rename'|'remove',
+  path:string,
+  target:string,
+  signal:AbortSignal,
+  onHostKey?:HostKeyConfirm,
+){
+  const io=await channel(server,{action,path,target},signal,onHostKey);
+  try{
+    const frame=await io.next();
+    if(!(frame instanceof ArrayBuffer)&&frame.type==='done')return;
+    throw new Error('服务器未确认完成该操作，请刷新目录核对');
+  }finally{io.close();}
+}
+
 
 function resumeData(cp:Checkpoint,resume:boolean,fingerprint:string){
   return {id:cp.id,offset:cp.offset,modified:cp.modified,digest:cp.digest,samples:fingerprint,resume};
 }
-export async function discardUpload(cp:Checkpoint,server:ServerItem,owner:number,signal:AbortSignal){
+export async function discardUpload(cp:Checkpoint,server:ServerItem,owner:number,signal:AbortSignal,onHostKey?:HostKeyConfirm){
   if(cp.action!=='upload'||!usable(cp)||cp.owner!==owner||await targetKey(server)!==cp.target)
     throw new Error('主机或断点已变更，清理已停止。');
-  const io=await channel(server,{action:'discard',path:cp.path,size:cp.size,checkpoint:resumeData(cp,true,'')},signal);
+  const io=await channel(server,{action:'discard',path:cp.path,size:cp.size,checkpoint:resumeData(cp,true,'')},signal,onHostKey);
   try{
     while(true){
       const frame=await io.next();
@@ -111,7 +151,7 @@ async function run(task:Task,c:Control,id:string) {
     signal.throwIfAborted();
     const fingerprint=await samples(cp);
     progress(cp.offset,resume?'核对远程断点…':'正在连接…');
-    const io=await channel(server,{action,path,size,checkpoint:resumeData({...cp,modified:cp.modified??task.modified},resume,fingerprint)},signal);
+    const io=await channel(server,{action,path,size,overwrite:!!task.overwrite,checkpoint:resumeData({...cp,modified:cp.modified??task.modified},resume,fingerprint)},signal,c.onHostKey);
     try{
       let ready=await io.next();
       while(!(ready instanceof ArrayBuffer)&&ready.type==='checking'){

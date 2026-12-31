@@ -42,6 +42,8 @@ const FSTAT: u8 = 8;
 const OPENDIR: u8 = 11;
 const READDIR: u8 = 12;
 const REMOVE: u8 = 13;
+const MKDIR: u8 = 14;
+const RMDIR: u8 = 15;
 const REALPATH: u8 = 16;
 const RENAME: u8 = 18;
 const STATUS: u8 = 101;
@@ -59,7 +61,7 @@ pub(super) fn validate(r: &Request) -> Result<()> {
     ensure!(
         matches!(
             r.action.as_str(),
-            "list" | "upload" | "download" | "discard"
+            "list" | "upload" | "download" | "discard" | "mkdir" | "rename" | "remove"
         ),
         "未知 SFTP 操作"
     );
@@ -73,14 +75,58 @@ pub(super) fn validate(r: &Request) -> Result<()> {
             "清理需要已有的上传断点"
         );
     }
-    if r.action != "list" {
+    let path_mutation = matches!(r.action.as_str(), "mkdir" | "rename" | "remove");
+    if r.action != "list" && !path_mutation {
         ensure!(
             r.path.starts_with('/') && leaf(r.path.rsplit('/').next().unwrap_or("")),
             "请选择有效的远程文件"
         );
         ensure!(r.size <= MAX_FILE, "文件大小超过单文件限制 1 TiB");
     }
+    if path_mutation {
+        ensure!(safe_absolute(&r.path), "请选择有效的远程路径");
+        if r.action == "mkdir" {
+            ensure!(
+                leaf(r.path.rsplit('/').next().unwrap_or("")),
+                "文件夹名称不能包含斜杠或控制字符"
+            );
+        }
+        if r.action == "rename" {
+            ensure!(
+                leaf(r.path.rsplit('/').next().unwrap_or("")),
+                "请选择有效的远程文件"
+            );
+            ensure!(
+                safe_absolute(&r.target),
+                "请填写新的名称（不能包含斜杠、.. 或控制字符）"
+            );
+            ensure!(
+                leaf(r.target.rsplit('/').next().unwrap_or("")),
+                "新名称不能包含斜杠或控制字符"
+            );
+            ensure!(
+                parent_path(&r.target) == parent_path(&r.path),
+                "仅支持在当前目录内重命名"
+            );
+            ensure!(r.target != r.path, "新名称与原名称相同");
+        }
+        return Ok(());
+    }
     Ok(())
+}
+
+fn parent_path(path: &str) -> &str {
+    path.rsplit_once('/').map(|(parent, _)| parent).unwrap_or("/")
+}
+
+fn safe_absolute(path: &str) -> bool {
+    path.starts_with('/')
+        && path.len() > 1
+        && path.len() <= 4096
+        && !path.chars().any(char::is_control)
+        && path[1..]
+            .split('/')
+            .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
 }
 
 fn string(data: impl AsRef<[u8]>) -> Vec<u8> {
@@ -349,6 +395,35 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Client<R, W> {
         }
         Ok(())
     }
+    async fn mkdir(&mut self, path: &str) -> Result<()> {
+        let mut params = string(path);
+        params.extend_from_slice(&0u32.to_be_bytes());
+        self.absent(path).await?;
+        self.query(MKDIR, &params).await?.expect(STATUS)?;
+        Ok(())
+    }
+    async fn rename(&mut self, from: &str, to: &str) -> Result<()> {
+        self.absent(to).await?;
+        let mut params = string(from);
+        params.extend_from_slice(&string(to));
+        self.query(RENAME, &params).await?.expect(STATUS)?;
+        Ok(())
+    }
+    async fn remove(&mut self, path: &str) -> Result<()> {
+        let attr = self
+            .query(LSTAT, &string(path))
+            .await?
+            .expect(ATTRS)?
+            .attrs()?;
+        let kind = attr.kind();
+        ensure!(
+            matches!(kind, "file" | "link" | "dir"),
+            "仅支持删除普通文件、符号链接或文件夹"
+        );
+        let op = if kind == "dir" { RMDIR } else { REMOVE };
+        self.query(op, &string(path)).await?.expect(STATUS)?;
+        Ok(())
+    }
     async fn download(&mut self, ws: &mut impl Channel, r: &Request) -> Result<()> {
         let info = self
             .query(LSTAT, &string(&r.path))
@@ -406,6 +481,25 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Client<R, W> {
         );
         Ok(())
     }
+    /// 查询远端路径（不限制类型），仅把“明确不存在”视为 None。
+    async fn existing_any(&mut self, path: &str) -> Result<Option<Attr>> {
+        let mut p = self.query(LSTAT, &string(path)).await?;
+        if p.kind == STATUS {
+            if p.status()? == 2 {
+                return Ok(None);
+            }
+            bail!("无法确认远程文件状态，请检查权限");
+        }
+        Ok(Some(p.expect(ATTRS)?.attrs()?))
+    }
+    fn overwrite_target_ok(attr: &Attr) -> Result<()> {
+        match attr.kind() {
+            "file" => Ok(()),
+            "dir" => bail!("目标位置存在同名文件夹，无法覆盖"),
+            "link" => bail!("目标位置是符号链接，已停止覆盖"),
+            _ => bail!("目标位置存在无法覆盖的特殊文件"),
+        }
+    }
     async fn upload(&mut self, ws: &mut impl Channel, r: &Request) -> Result<()> {
         let dir = r.path.rsplit_once('/').context("目录无效")?.0;
         let tmp = r
@@ -437,7 +531,11 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Client<R, W> {
                 None => bail!("远程断点已不存在，请从头上传"),
             }
         } else {
-            self.absent(&r.path).await?;
+            if !r.overwrite {
+                self.absent(&r.path).await?;
+            } else if let Some(existing) = self.existing_any(&r.path).await? {
+                Self::overwrite_target_ok(&existing)?;
+            }
             self.open(&tmp, true).await?
         };
         let mut cancelled = false;
@@ -496,10 +594,18 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Client<R, W> {
             );
             self.close(&handle).await?;
             closed = true;
-            self.absent(&r.path).await?;
+            if !r.overwrite {
+                self.absent(&r.path).await?;
+            }
             let msg = ws.pull().await?;
             cancelled = matches!(&msg,Message::Text(s) if s=="cancel");
             ensure!(matches!(msg,Message::Text(s) if s=="commit"), "上传未完成");
+            if r.overwrite {
+                if let Some(existing) = self.existing_any(&r.path).await? {
+                    Self::overwrite_target_ok(&existing)?;
+                    self.query(REMOVE, &string(&r.path)).await?.expect(STATUS)?;
+                }
+            }
             let mut rename = string(&tmp);
             rename.extend_from_slice(&string(&r.path));
             self.query(RENAME, &rename).await?.expect(STATUS)?;
@@ -554,6 +660,9 @@ pub(super) async fn run(
         "download" => client.download(ws, r).await,
         "upload" => client.upload(ws, r).await,
         "discard" => client.discard(ws, r).await,
+        "mkdir" => client.mkdir(&r.path).await,
+        "rename" => client.rename(&r.path, &r.target).await,
+        "remove" => client.remove(&r.path).await,
         _ => bail!("操作不支持"),
     }
 }

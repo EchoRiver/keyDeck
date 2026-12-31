@@ -3,8 +3,19 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <script>
+      (function () {
+        try {
+          var mode = localStorage.getItem('kd_ui_theme');
+          if (mode !== 'dark' && mode !== 'light' && mode !== 'system') mode = 'light';
+          var dark = mode === 'dark' || (mode === 'system' && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+          document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+          document.documentElement.style.colorScheme = dark ? 'dark' : 'light';
+        } catch (e) {}
+      })();
+    </script>
     <link rel="icon" type="image/png" href="/logo.png" />
-    <title>KeyDeck — 服务器密钥与文件控制台</title>
+    <title>KeyDeck — Windows SSH 工作台</title>
   </head>
   <body class="bg-paper-canvas text-paper-ink antialiased">
     <div id="root"></div>

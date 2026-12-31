@@ -410,3 +410,38 @@ fn scoped_claim_blocks_concurrent_resume_and_invalid_offsets() {
     r.checkpoint.as_mut().unwrap().offset = WINDOW as u64 + 1;
     assert!(claim(&r).is_err());
 }
+
+#[test]
+fn file_management_actions_only_accept_safe_sibling_paths() {
+    let check = |action: &str, path: &str, target: &str| {
+        validate(&serde_json::from_value::<Request>(json!({
+            "host":"offline.invalid","username":"tester","port":22,"jump":"","confirmed":true,
+            "action":action,"path":path,"target":target
+        })).unwrap())
+        .is_ok()
+    };
+    assert!(check("mkdir", "/tmp/new", ""));
+    assert!(!check("mkdir", "/", ""));
+    assert!(!check("mkdir", "/tmp/a/../b", ""));
+    assert!(!check("mkdir", "/tmp/bad\\name", ""));
+    assert!(check("rename", "/tmp/a", "/tmp/b"));
+    assert!(!check("rename", "/tmp/a", "/var/b"));
+    assert!(!check("rename", "/tmp/a", "/tmp/a"));
+    assert!(!check("rename", "/tmp/a", "/tmp/nested/b"));
+    assert!(!check("rename", "/tmp/a", "/tmp/.."));
+    assert!(check("remove", "/tmp/a", ""));
+    assert!(!check("remove", "/", ""));
+    assert!(!check("drop", "/tmp/a", ""));
+}
+
+#[test]
+fn overwrite_only_accepts_regular_files() {
+    let attr = |mode: Option<u32>| Attr { mode, ..Default::default() };
+    let check = |a: &Attr| {
+        Client::<tokio::io::Empty, tokio::io::Sink>::overwrite_target_ok(a).is_ok()
+    };
+    assert!(check(&attr(Some(0o100644))));
+    assert!(!check(&attr(Some(0o040755))));
+    assert!(!check(&attr(Some(0o120777))));
+    assert!(!check(&attr(None)));
+}

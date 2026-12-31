@@ -1,18 +1,21 @@
 import React, { useState } from 'react';
-import { AlertTriangle, Copy, Fingerprint, RefreshCw } from 'lucide-react';
+import { AlertTriangle, Copy, Fingerprint, RefreshCw, Trash2 } from 'lucide-react';
 import { apiFetch, type ServerItem } from './api';
 
 type Entry = { marker:'host'|'authority'|'revoked'; algorithm:string; fingerprint:string };
 type Lookup = { host:string; port:number; records:Entry[]; incomplete:boolean };
 const label = { host:'主机公钥', authority:'证书颁发机构', revoked:'已撤销' };
 
-export function HostIdentity({server, copy}: {
+export function HostIdentity({server, copy, ask, notify}: {
   server:ServerItem;
   copy:(text:string, message:string) => void;
+  ask:(options:{title:string;message:string;confirmText?:string;danger?:boolean;onConfirm:()=>void|Promise<void>})=>void;
+  notify:(message:string)=>void;
 }) {
   const [result, setResult] = useState<Lookup>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [removingKey, setRemovingKey] = useState<string | null>(null);
 
   async function load() {
     setBusy(true);
@@ -49,6 +52,30 @@ export function HostIdentity({server, copy}: {
             {revoked && <AlertTriangle size={14}/>}
             {label[item.marker]} <span className="mono text-[11px] font-normal">{item.algorithm}</span>
             <button title="复制指纹" className="ml-auto hover:text-blue-600" onClick={()=>copy(item.fingerprint,'已复制主机指纹')}><Copy size={14}/></button>
+            {!revoked && (
+              <button title="移除本机记录" aria-label={'移除本机记录 '+item.fingerprint} disabled={removingKey!==null}
+                className="hover:text-red-600 disabled:opacity-40"
+                onClick={()=>ask({
+                  title:'移除本机主机记录',
+                  message:`从本机 known_hosts 移除这条记录？\n${server.host}:${server.port}\n${item.fingerprint}\n\n仅在确认服务器已更换密钥或不再使用该主机时移除。原文件会先备份为 known_hosts.keydeck.bak。`,
+                  danger:true,
+                  confirmText:'移除记录',
+                  onConfirm:async()=>{
+                    setRemovingKey(item.fingerprint);
+                    try{
+                      const res=await apiFetch<{message?:string}>(`/api/v1/servers/${encodeURIComponent(server.id)}/host-keys/remove`,{method:'POST',body:JSON.stringify({fingerprint:item.fingerprint})});
+                      notify(res.message||'已移除本机主机记录');
+                      await load();
+                    }catch(err){
+                      notify(err instanceof Error?err.message:'无法移除本机主机记录');
+                    }finally{
+                      setRemovingKey(null);
+                    }
+                  },
+                })}>
+                {removingKey===item.fingerprint?<RefreshCw size={13} className="animate-spin"/>:<Trash2 size={14}/>}
+              </button>
+            )}
           </div>
           <div className="mono break-all select-all">{item.fingerprint}</div>
         </div>;

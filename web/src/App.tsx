@@ -33,6 +33,10 @@ import {
   ChevronDown,
   Square,
   Save,
+  CircleCheck,
+  TriangleAlert,
+  CircleAlert,
+  Info,
 } from 'lucide-react';
 import { Network, PanelsTopLeft } from 'lucide-react';
 import UpdateNotice from './UpdateNotice';
@@ -46,6 +50,8 @@ import { HostIdentity } from './HostIdentity';
 import { Hosts, SessionPicker, endpoint, matchesHost, parseTarget, environment, type Target } from './Hosts';
 import { Workspaces } from './Workspaces';
 import { KeychainView } from './KeychainView';
+import { Settings as SettingsView } from './Settings';
+import { SessionCredentialGate } from './sessionCredential';
 import { savedLayouts, type SessionLayout, type WorkspacePreset } from './terminalModel';
 import { readLocal, saveLocal, readableError } from './serviceChannel';
 import { SplitTerminal } from './SplitTerminal';
@@ -62,7 +68,16 @@ import {
   type UserInfo,
 } from './api';
 
-type NavKey = 'forward' | 'workspaces' | 'hosts' | 'keychain' | 'snippets' | 'backup' | 'logs';
+type NavKey = 'forward' | 'workspaces' | 'hosts' | 'keychain' | 'snippets' | 'backup' | 'logs' | 'settings';
+type ToastTone = 'info' | 'success' | 'warn' | 'error';
+type ToastState = { id: number; msg: string; tone: ToastTone };
+
+function toastToneFor(msg: string): ToastTone {
+  if (/失败|错误|无法|不可用|异常|拒绝|超时|无效|未找到|不一致|冲突/.test(msg)) return 'error';
+  if (/警告|注意|即将|已取消|请先|请检查|请确认|需要|仍/.test(msg)) return 'warn';
+  if (/已复制|已保存|已添加|已删除|已完成|成功|已恢复|已导入|已打开|已更新|已清理/.test(msg)) return 'success';
+  return 'info';
+}
 type AuthType = 'key' | 'password' | 'key_and_password';
 type KeySource = 'local' | 'managed' | 'custom' | 'none';
 
@@ -135,6 +150,8 @@ const AUDIT_ACTION_LABELS: Record<string, string> = {
   'server.ssh_policy_confirm': '确认 SSHD 策略',
   'server.ssh_policy_rollback': '回滚 SSHD 策略',
   'group.rename': '重命名分组',
+  'server.session_auth': '设置本次会话临时密码',
+  'server.known_host_remove': '移除本机主机指纹',
   'key.create': '创建托管密钥',
   'key.import': '粘贴导入托管密钥',
   'key.update': '编辑托管密钥',
@@ -212,7 +229,16 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
   const [savingHost, setSavingHost] = useState(false);
   const [envFilter, setEnvFilter] = useState('');
   const [pinnedOnly, setPinnedOnly] = useState(false);
-  const [recent, setRecent] = useState<string[]>([]);
+  const recentStorageKey = 'kd_recent_hosts_v1_' + user.id;
+  const [recent, setRecent] = useState<string[]>(() => {
+    try {
+      const stored = JSON.parse(localStorage.getItem('kd_recent_hosts_v1_' + user.id) || '[]');
+      return Array.isArray(stored) ? stored.filter((id: unknown) => typeof id === 'string').slice(0, 8) : [];
+    } catch { return []; }
+  });
+  useEffect(() => {
+    try { localStorage.setItem(recentStorageKey, JSON.stringify(recent.slice(0, 8))); } catch { /* 保留内存态 */ }
+  }, [recent, recentStorageKey]);
   const [collapsed, setCollapsed] = useState(false);
   const tabCounter = React.useRef(0);
 
@@ -220,6 +246,7 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
   const [activeTopTab, setActiveTopTab] = useState<string>('vaults');
   const [openTabs, setOpenTabs] = useState<OpenTab[]>([]);
   const [forwardIds,setForwardIds]=useState<string[]>([]);
+  const [forwardAutoTrigger,setForwardAutoTrigger]=useState<{serverId:string;seq:number}|null>(null);
   const [transferIds,setTransferIds]=useState<string[]>([]);
   const [recoveryCount,setRecoveryCount]=useState(0);
   const [recoveryOpen,setRecoveryOpen]=useState(false);
@@ -238,7 +265,8 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
   });
   const [selectedHostId, setSelectedHostId] = useState<string | null>(null);
   const [showNewHostModal, setShowNewHostModal] = useState(false);
-  const [toast, setToast] = useState<string | null>(null);
+  const [toast, setToast] = useState<ToastState | null>(null);
+  const toastTimer = React.useRef<number>();
   const [renamingGroup, setRenamingGroup] = useState<{ oldName: string; newName: string } | null>(null);
   const [tabMenu, setTabMenu] = useState<{ tabId: string; x: number; y: number } | null>(null);
   const [snippetMenu, setSnippetMenu] = useState<{ snippet: SnippetItem; x: number; y: number } | null>(null);
@@ -548,6 +576,7 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
 
   // Backup
   const [restoreReport,setRestoreReport] = useState('');
+  const [restoreNeedsReload,setRestoreNeedsReload] = useState(false);
   const [backupPass, setBackupPass] = useState('');
   const [backupPassConfirm, setBackupPassConfirm] = useState('');
   const [lastBackupInfo, setLastBackupInfo] = useState<{ filename: string; at: string } | null>(() => {
@@ -563,9 +592,16 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
   const [saveLayoutModal, setSaveLayoutModal] = useState<{ name: string } | null>(null);
 
   const notify = useCallback((msg: string) => {
-    setToast(msg);
-    window.setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 2600);
+    const tone = toastToneFor(msg);
+    const id = Date.now() + Math.random();
+    setToast({ id, msg, tone });
+    window.clearTimeout(toastTimer.current);
+    const duration = tone === 'error' ? 6500 : tone === 'warn' ? 4200 : 2800;
+    toastTimer.current = window.setTimeout(() => {
+      setToast((cur) => (cur?.id === id ? null : cur));
+    }, duration);
   }, []);
+  useEffect(() => () => window.clearTimeout(toastTimer.current), []);
 
   useEffect(() => {
     if (!verifyUntil) { setVerifySecLeft(0); return; }
@@ -777,6 +813,7 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
     setActiveTopTab(tabId);
     setRecent(prev => [s.id, ...prev.filter(id => id !== s.id)].slice(0,8));
     setSelectedHostId(s.id);
+    setForwardAutoTrigger({ serverId: s.id, seq: Date.now() });
   }
 
   function quickConnect(target: Target) {
@@ -1057,6 +1094,60 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
     finally {setSavingHost(false);}
   };
 
+  const handleBatchUpdateHosts = async (ids: string[], patch: { group_name?: string; env?: string }) => {
+    try {
+      const res = await apiFetch<{ updated: number; requested: number }>('/api/v1/servers/batch/update', {
+        method: 'PATCH',
+        body: JSON.stringify({ ids, ...patch }),
+      });
+      notify(`已更新 ${res.updated} 台主机${res.updated < ids.length ? '（部分主机已不存在）' : ''}`);
+      await loadAll();
+    } catch (err: any) {
+      notify(err?.message || '批量更新主机失败');
+    }
+  };
+
+  const handleBatchDeleteHosts = (ids: string[]) => {
+    if (!ids.length) return;
+    const blocked = ids.filter((id) => hasSession(id));
+    const targets = ids.filter((id) => !hasSession(id));
+    if (!targets.length) {
+      notify('所选主机都有进行中的会话、转发或传输任务，请先关闭。');
+      return;
+    }
+    askConfirm({
+      title: `删除选中的 ${targets.length} 台主机？`,
+      message:
+        `将删除 ${targets.length} 台主机档案（不会影响服务器本身或本机密钥文件）。` +
+        (blocked.length ? `\n其中 ${blocked.length} 台因存在进行中的会话或任务将被跳过。` : ''),
+      confirmText: '删除',
+      danger: true,
+      onConfirm: async () => {
+        const removed = new Set<string>();
+        let failed = 0;
+        for (const id of targets) {
+          try {
+            await apiFetch('/api/v1/servers/' + id, { method: 'DELETE' });
+            removed.add(id);
+            delete remoteKeysCacheRef.current[id];
+            delete remoteAccountsCacheRef.current[id];
+          } catch {
+            failed++;
+          }
+        }
+        if (removed.size) {
+          setOpenTabs((prev) => prev.filter((t) => !(t.refId && removed.has(t.refId))));
+          if (activeHost && removed.has(activeHost.id)) { setActiveTopTab('vaults'); setNav('hosts'); }
+          setServers((prev) => prev.filter((h) => !removed.has(h.id)));
+          setRecent((prev) => prev.filter((id) => !removed.has(id)));
+          if (selectedHostId && removed.has(selectedHostId)) setSelectedHostId(null);
+        }
+        notify(failed ? `已删除 ${removed.size} 台，${failed} 台删除失败` : `已删除 ${removed.size} 台主机`);
+        await loadAll();
+      },
+    });
+  };
+
   const handleDeleteHost = (s: ServerItem) => {
     if (hasSession(s.id)) {
       notify('请先关闭该主机的会话、转发和传输任务。');
@@ -1103,18 +1194,30 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
   };
 
   const tabStatuses: Record<string,[string,string]> = {
-    dormant:['等待手动连接','#94a3b8'],trust:['待核对主机指纹','#fbbf24'], connecting:['正在连接','#60a5fa'], auth:['等待认证','#fbbf24'], connected:['会话已就绪','#34d399'],
-    open:['通道已打开，登录状态请查看终端','#38bdf8'],closed:['已断开','#94a3b8'],error:['连接异常','#fb7185'],picker:['选择会话','#cbd5e1']
+    dormant:['等待手动连接','#94a3b8'],trust:['待核对主机指纹','#fbbf24'], connecting:['正在连接','#60a5fa'], auth:['认证中','#60a5fa'], connected:['已连接','#34d399'],
+    closed:['已断开','#94a3b8'],error:['连接异常','#fb7185'],picker:['选择会话','#cbd5e1']
   };
-  const sidebarItems: { key: NavKey; label: string; icon: React.ReactNode }[] = [
-    { key: 'hosts', label: 'Hosts', icon: <Server className="w-4 h-4" /> },
-    { key: 'workspaces', label: 'Workspaces', icon: <PanelsTopLeft size={16}/> },
-    { key: 'forward', label: 'Port Forwarding', icon: <Network size={16}/> },
-    { key: 'keychain', label: 'Keychain', icon: <KeyRound className="w-4 h-4" /> },
-    { key: 'snippets', label: 'Snippets', icon: <Braces className="w-4 h-4" /> },
-    { key: 'backup', label: 'Backup', icon: <Archive className="w-4 h-4" /> },
-    { key: 'logs', label: 'Logs', icon: <Clock className="w-4 h-4" /> },
+  const sidebarItems: { key: NavKey; label: string; keywords: string[]; icon: React.ReactNode }[] = [
+    { key: 'hosts', label: '主机', keywords: ['hosts', 'host', '服务器'], icon: <Server className="w-4 h-4" /> },
+    { key: 'workspaces', label: '工作空间', keywords: ['workspaces', 'workspace', '布局'], icon: <PanelsTopLeft size={16}/> },
+    { key: 'forward', label: '端口转发', keywords: ['port forwarding', 'forward', '转发', '隧道'], icon: <Network size={16}/> },
+    { key: 'keychain', label: '密钥', keywords: ['keychain', 'keys', '密钥与身份', '凭据'], icon: <KeyRound className="w-4 h-4" /> },
+    { key: 'snippets', label: '常用命令', keywords: ['snippets', 'snip', '命令', '片段'], icon: <Braces className="w-4 h-4" /> },
+    { key: 'backup', label: '备份', keywords: ['backup', '备份与恢复', '导出', '恢复'], icon: <Archive className="w-4 h-4" /> },
+    { key: 'logs', label: '日志', keywords: ['logs', 'audit', '审计', '操作日志'], icon: <Clock className="w-4 h-4" /> },
+    { key: 'settings', label: '设置', keywords: ['settings', 'preferences', '偏好', '选项'], icon: <Settings2 className="w-4 h-4" /> },
   ];
+  const sidebarGroups: { title: string; keys: NavKey[] }[] = [
+    { title: '连接与工作区', keys: ['hosts', 'workspaces', 'forward'] },
+    { title: '身份与命令', keys: ['keychain', 'snippets'] },
+    { title: '数据与记录', keys: ['backup', 'logs'] },
+  ];
+
+  const openFixedModule = (key: 'vaults' | 'sftp' | 'pubkeys') => {
+    if (key === 'sftp') showRemote('sftp');
+    else if (key === 'pubkeys') showRemote('pubkeys');
+    else setActiveTopTab('vaults');
+  };
 
   const isTauriApp = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 
@@ -1128,6 +1231,21 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
       else await win.close();
     } catch { /* ignore */ }
   };
+
+  const navButton = (it: (typeof sidebarItems)[number]) => (
+    <button
+      key={it.key}
+      type="button"
+      title={it.label}
+      aria-current={nav === it.key ? 'page' : undefined}
+      onClick={() => { setNav(it.key); if (it.key === 'logs') void loadAll(); }}
+      className={'w-full flex items-center gap-2.5 rounded-lg py-2 px-3 text-[13px] transition-colors ' + (nav === it.key ? 'bg-slate-100 text-slate-900 font-semibold' : 'text-slate-600 font-medium hover:bg-slate-50 hover:text-slate-900')}
+    >
+      {it.icon}
+      {!collapsed && <span className="truncate">{it.label}</span>}
+      {it.key === 'forward' && forwardIds.length > 0 && <span aria-hidden="true" className="w-2 h-2 bg-emerald-500 rounded-full ml-auto" />}
+    </button>
+  );
 
   return (
     <div className="h-screen flex flex-col bg-[#F1F5F9] text-slate-900 overflow-hidden">
@@ -1148,36 +1266,46 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
           <Menu className="w-4 h-4" />
         </button>
 
-        <button
-          onClick={() => setActiveTopTab('vaults')}
-          className={`flex items-center gap-1.5 px-3 h-7 rounded-lg text-xs font-medium transition shrink-0 ${
-            activeTopTab === 'vaults' ? 'bg-[#252C3F] text-white' : 'text-slate-400 hover:bg-[#1D2333] hover:text-slate-200'
-          }`}
-        >
-          <ShieldCheck className="w-3.5 h-3.5" /> Vaults
-        </button>
-
-        <button
-          onClick={() => showRemote('sftp')}
-          className={`flex items-center gap-1.5 px-3 h-7 rounded-lg text-xs font-medium transition shrink-0 ${
-            activeTopTab === 'sftp' ? 'bg-[#252C3F] text-white' : 'text-slate-400 hover:bg-[#1D2333] hover:text-slate-200'
-          }`}
-        >
-          <FolderOpen className="w-3.5 h-3.5" /> SFTP{transferIds.length>0&&<span className="h-2 w-2 bg-emerald-400 rounded-full"/>}
-        </button>
-        {recoveryCount>0&&<button className="shrink-0 rounded-lg px-2 h-7 text-xs text-amber-200 bg-amber-400/10 hover:bg-amber-400/20"
+        {/* 固定模块区：Vaults / SFTP / Pubkeys。与会话标签区分：统一容器、无关闭按钮、选中态带指示线 */}
+        <div className="flex items-center gap-0.5 p-0.5 rounded-lg bg-[#1B2131] border border-white/5 shrink-0">
+          {([
+            { key: 'vaults' as const, label: 'Vaults', title: 'Vaults · 主机与数据', icon: <ShieldCheck className="w-3.5 h-3.5" /> },
+            { key: 'sftp' as const, label: 'SFTP', title: 'SFTP · 远程文件', icon: <FolderOpen className="w-3.5 h-3.5" /> },
+            { key: 'pubkeys' as const, label: 'Pubkeys', title: 'Pubkeys · 公钥管理', icon: <KeyRound className="w-3.5 h-3.5" /> },
+          ]).map((item) => {
+            const active = activeTopTab === item.key;
+            return (
+              <button
+                key={item.key}
+                type="button"
+                aria-label={item.label}
+                aria-pressed={active}
+                title={item.title}
+                onClick={() => openFixedModule(item.key)}
+                className={`relative flex items-center gap-1.5 px-2.5 h-7 rounded-md text-xs font-medium transition shrink-0 ${
+                  active ? 'bg-[#2B3449] text-white shadow-sm' : 'text-slate-400 hover:bg-[#222A3C] hover:text-slate-200'
+                }`}
+              >
+                {item.icon}
+                <span className="hidden lg:inline">{item.label}</span>
+                {item.key === 'sftp' && transferIds.length > 0 && (
+                  <span aria-hidden="true" className="ml-0.5 min-w-4 h-4 px-1 rounded-full bg-emerald-400 text-slate-950 text-[10px] font-semibold inline-flex items-center justify-center">
+                    {transferIds.length}
+                  </span>
+                )}
+                {active && <span aria-hidden="true" className="absolute left-2 right-2 -bottom-[3px] h-[2px] rounded-full bg-sky-400" />}
+              </button>
+            );
+          })}
+        </div>
+        {recoveryCount>0&&<button className="shrink-0 rounded-lg px-2 h-7 text-xs text-amber-200 bg-amber-400/10 hover:bg-amber-400/20 ml-1"
           onClick={()=>setRecoveryOpen(true)} title="传输恢复中心">断点 {recoveryCount}</button>}
 
-        <button
-          onClick={() => showRemote('pubkeys')}
-          className={`flex items-center gap-1.5 px-3 h-7 rounded-lg text-xs font-medium transition shrink-0 ${
-            activeTopTab === 'pubkeys' ? 'bg-[#252C3F] text-white' : 'text-slate-400 hover:bg-[#1D2333] hover:text-slate-200'
-          }`}
-        >
-          <KeyRound className="w-3.5 h-3.5" /> Pubkeys
-        </button>
-
-        <div className="w-px h-4 bg-slate-700/70 mx-0.5 shrink-0" />
+        {/* 模块区 / 会话区分隔 */}
+        <div className="flex items-center gap-2 mx-2 shrink-0" aria-hidden="true">
+          <span className="w-px h-5 bg-slate-700/80" />
+          <span className="hidden xl:inline text-[10px] tracking-wider text-slate-500 select-none">会话</span>
+        </div>
 
         <div
           data-tauri-drag-region
@@ -1210,6 +1338,11 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
               </button>
             </div>
           ))}
+          {!openTabs.length && (
+            <span className="hidden md:inline text-[11px] text-slate-500 select-none truncate pr-2">
+              尚未打开会话 · 点击 + 或 Ctrl+K 连接主机
+            </span>
+          )}
           <button
             onClick={() => {setPaletteQuery('');setShowPalette(true);}}
             title="新建会话"
@@ -1325,7 +1458,7 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
 
         {/* 非终端页面视图 */}
         <div className={activeTopTab==='vaults'&&nav==='forward'?'absolute inset-y-0 right-0 flex bg-slate-100':'hidden'} style={{left:collapsed?64:192}}>
-          <PortForwards visible={activeTopTab==='vaults'&&nav==='forward'} servers={servers} storage={'kd_forwards_v1_'+user.id} notify={notify} ask={askConfirm} onBusy={setForwardIds}/>
+          <PortForwards visible={activeTopTab==='vaults'&&nav==='forward'} servers={servers} storage={'kd_forwards_v1_'+user.id} notify={notify} ask={askConfirm} onBusy={setForwardIds} autoStartFor={forwardAutoTrigger}/>
         </div>
         <SftpManager owner={user.id} recoveryOpen={recoveryOpen} showRecovery={setRecoveryOpen} onCount={setRecoveryCount}
           focusFiles={id=>{setSelectedHostId(id);setLegacyFiles(false);setActiveTopTab('sftp');}} visible={activeTopTab==='sftp'&&!legacyFiles} server={activeTopTab==='sftp'?activeHost??undefined:undefined}
@@ -1626,7 +1759,7 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
                       <div className="flex justify-between gap-3"><span className="text-slate-500 shrink-0">备注</span><span className="text-right text-slate-600">{activeHost.note}</span></div>
                     )}
                   </div>
-                  <HostIdentity key={hostIdentity} server={activeHost} copy={copyText}/>
+                  <HostIdentity key={hostIdentity} server={activeHost} copy={copyText} ask={askConfirm} notify={notify}/>
                 </div>
               )}
 
@@ -2255,20 +2388,34 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
         ) : (
           /* 默认 Vaults 视图：左侧白色导航 + 右侧浅灰蓝主工作区 */
           <>
-            <aside className={(collapsed?'w-16':'w-48')+' shrink-0 bg-white border-r border-slate-200 px-2.5 py-3 flex flex-col gap-0.5'}>
-            {sidebarItems.map(it => (
-              <button key={it.key} title={it.label} onClick={()=>{setNav(it.key); if(it.key==='logs') void loadAll();}}
-                className={'flex items-center gap-2.5 rounded-lg py-2 px-3 text-[13px] transition-colors '+(nav===it.key?'bg-slate-100 text-slate-900 font-semibold':'text-slate-600 font-medium hover:bg-slate-50 hover:text-slate-900')}>
-                {it.icon}{!collapsed && <span className="truncate">{it.label}</span>}{it.key==='forward'&&forwardIds.length>0&&<span className="w-2 h-2 bg-emerald-500 rounded-full ml-auto"/>}
-              </button>
-            ))}
-            <div className="mt-auto border-t border-slate-100 pt-3 text-xs text-slate-400 px-3 flex items-center gap-2" title="数据保存在本机">
-              <ShieldCheck size={15}/>{!collapsed && 'Local Vault'}
+            <aside className={(collapsed?'w-16':'w-48')+' shrink-0 bg-white border-r border-slate-200 px-2.5 py-2 flex flex-col gap-0.5'}>
+            <div className="flex-1 min-h-0 overflow-y-auto -mx-1 px-1 flex flex-col gap-0.5">
+              {sidebarGroups.map(group => (
+                <div key={group.title} className="flex flex-col gap-0.5">
+                  {!collapsed && <div className="px-3 pt-2.5 pb-1 text-[10px] font-semibold tracking-wider text-slate-400 select-none">{group.title}</div>}
+                  {group.keys.map(key => {
+                    const it = sidebarItems.find(item => item.key === key);
+                    return it ? navButton(it) : null;
+                  })}
+                </div>
+              ))}
+            </div>
+            <div className="border-t border-slate-100 pt-2 flex flex-col gap-0.5">
+              {sidebarItems.filter(it => it.key === 'settings').map(it => navButton(it))}
+            </div>
+            <div className="border-t border-slate-100 pt-2 text-xs text-slate-400 px-3 flex items-center gap-2" title="数据保存在本机">
+              <ShieldCheck size={15}/>{!collapsed && '数据保存在本机'}
             </div>
             {!desktop && <button className="kd-toggle" onClick={()=>askConfirm({title:'退出登录',message:'终端、端口转发和传输任务都将中断。',confirmText:'退出',onConfirm:logout})}>退出{!collapsed && '登录'}</button>}
           </aside>
           <main className="flex-1 min-w-0 flex flex-col overflow-hidden">
 
+            {nav === 'settings' && (
+              <SettingsView
+                onOpenBackup={() => setNav('backup')}
+                onOpenLogs={() => { setNav('logs'); void loadAll(); }}
+              />
+            )}
             {nav==='workspaces'&&<Workspaces storage={'kd_workspaces_v1_'+user.id} current={openTabs.flatMap(t=>t.snapshot?[t.snapshot]:[])}
                   temporary={new Set(openTabs.flatMap(t=>t.temporary?[t.temporary.id]:[]))} servers={servers}
                   restore={restoreWorkspace} ask={askConfirm} notify={notify}/>}
@@ -2294,7 +2441,8 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
               list={viewMode==='list'} changeView={setViewMode} query={searchText} setQuery={setSearchText}
               selected={selectedHostId} select={setSelectedHostId} pinned={pinnedOnly} togglePin={()=>setPinnedOnly(v=>!v)}
               env={envFilter} setEnv={setEnvFilter} clear={clearFilters} retry={loadAll}
-              openPicker={()=>{setPaletteQuery(searchText);setShowPalette(true);}} error={hostError} loading={loadingHosts} recent={recent} color={hostColor}/>}
+              openPicker={()=>{setPaletteQuery(searchText);setShowPalette(true);}} error={hostError} loading={loadingHosts} recent={recent} color={hostColor}
+              batchUpdate={(ids,patch)=>{void handleBatchUpdateHosts(ids,patch);}} batchRemove={handleBatchDeleteHosts}/>}
             {nav === 'keychain' && (
               <KeychainView
                 keys={keys}
@@ -2561,7 +2709,7 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
                         </span>
                       )}
                     </div>
-                  <p className="text-xs leading-5 text-slate-600">包含主机配置、密钥引用及命令模板。密码和私钥不会导出，请另行妥善保管。恢复后请核对登录凭据和本机路径。</p>
+                  <p className="text-xs leading-5 text-slate-600">包含主机配置、密钥引用、命令模板，以及本机偏好（工作空间布局、端口转发规则、终端外观）。密码和私钥不会导出，请另行妥善保管；偏好恢复后需重启应用生效。</p>
                     <input type="password" value={backupPass} onChange={(e) => setBackupPass(e.target.value)} placeholder="备份口令（至少 8 个字符）" className="w-full px-3 py-2 rounded-lg border border-slate-200 text-xs" />
                     <input type="password" value={backupPassConfirm} onChange={(e) => setBackupPassConfirm(e.target.value)} placeholder="再次输入备份口令以确认" className="w-full px-3 py-2 rounded-lg border border-slate-200 text-xs" />
                     {backupPassConfirm && backupPass !== backupPassConfirm && (
@@ -2572,7 +2720,13 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
                       onClick={async () => {
                         if (backupPass !== backupPassConfirm) return notify('两次输入的备份口令不一致');
                         try {
-                          const r = await apiFetch<{ filename: string; bundle: string }>('/api/v1/backup/export', { method: 'POST', body: JSON.stringify({ passphrase: backupPass }) });
+                          const readStored = (key: string) => { try { return JSON.parse(localStorage.getItem(key) || 'null'); } catch { return null; } };
+                          const preferences = {
+                            forwards: readStored('kd_forwards_v1_' + user.id),
+                            workspaces: readStored('kd_workspaces_v1_' + user.id),
+                            appearance: readStored('kd_terminal_appearance'),
+                          };
+                          const r = await apiFetch<{ filename: string; bundle: string }>('/api/v1/backup/export', { method: 'POST', body: JSON.stringify({ passphrase: backupPass, preferences }) });
                           setBackupPass(''); setBackupPassConfirm(''); setExportedBundle(r.bundle);
                           const fname = r.filename || 'keydeck-backup.kdbak';
                           setExportedFilename(fname);
@@ -2619,7 +2773,14 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
                   </div>
                   <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
                     <div className="text-sm font-semibold">导入配置备份</div>
-                  {restoreReport && <p role="status" className="text-xs p-3 text-blue-800 bg-blue-50 rounded-lg leading-5">{restoreReport}</p>}
+                  {restoreReport && (
+                    <div role="status" className="flex flex-wrap items-center gap-2 text-xs p-3 text-blue-800 bg-blue-50 rounded-lg leading-5">
+                      <span>{restoreReport}</span>
+                      {restoreNeedsReload && (
+                        <button type="button" className="kd-action" onClick={() => window.location.reload()}>重新加载以应用偏好</button>
+                      )}
+                    </div>
+                  )}
                     <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-medium cursor-pointer w-fit">
                       <Upload className="w-3.5 h-3.5" /> 选择本地备份文件
                       <input
@@ -2649,6 +2810,7 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
                             missing_credentials: number;
                             imported_snippets: number;
                             skipped_snippets: number;
+                            local_preferences?: { forwards?: unknown; workspaces?: unknown; appearance?: unknown } | null;
                           }>('/api/v1/backup/import', {
                             method: 'POST',
                             body: JSON.stringify({ bundle: importBundle, passphrase: importPass, preview: true }),
@@ -2658,17 +2820,29 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
                             message:
                               `预览结果（仅新增不覆盖已有项）：\n` +
                               `• 主机：新增 ${p.imported_servers} 台，跳过同名 ${p.skipped_servers} 台${p.missing_credentials ? `（其中 ${p.missing_credentials} 台需后续补充登录凭据）` : ''}\n` +
-                              `• 常用命令：新增 ${p.imported_snippets} 条，跳过重复 ${p.skipped_snippets} 条\n\n` +
-                              `确认写入当前配置库？`,
+                              `• 常用命令：新增 ${p.imported_snippets} 条，跳过重复 ${p.skipped_snippets} 条\n` +
+                              (p.local_preferences ? `• 本地偏好：包含工作空间 / 转发规则 / 终端外观（恢复后重启应用生效）\n` : '') +
+                              `\n确认写入当前配置库？`,
                             confirmText: '确认写入恢复',
                             onConfirm: async () => {
                               try {
-                                const r = await apiFetch<{ imported_servers: number; skipped_servers: number; missing_credentials: number; imported_snippets: number; skipped_snippets: number }>('/api/v1/backup/import', {
+                                const r = await apiFetch<{ imported_servers: number; skipped_servers: number; missing_credentials: number; imported_snippets: number; skipped_snippets: number; local_preferences?: { forwards?: unknown; workspaces?: unknown; appearance?: unknown } | null }>('/api/v1/backup/import', {
                                   method: 'POST',
                                   body: JSON.stringify({ bundle: importBundle, passphrase: importPass }),
                                 });
                                 setImportPass('');
-                                setRestoreReport(`主机导入 ${r.imported_servers} 台，跳过 ${r.skipped_servers} 台，${r.missing_credentials} 台需补充凭据。命令导入 ${r.imported_snippets} 条，跳过 ${r.skipped_snippets} 条。`);
+                                let prefNote = '';
+                                let restoredPrefs = 0;
+                                if (r.local_preferences && typeof r.local_preferences === 'object') {
+                                  try {
+                                    if (r.local_preferences.forwards != null) { localStorage.setItem('kd_forwards_v1_' + user.id, JSON.stringify(r.local_preferences.forwards)); restoredPrefs++; }
+                                    if (r.local_preferences.workspaces != null) { localStorage.setItem('kd_workspaces_v1_' + user.id, JSON.stringify(r.local_preferences.workspaces)); restoredPrefs++; }
+                                    if (r.local_preferences.appearance != null) { localStorage.setItem('kd_terminal_appearance', JSON.stringify(r.local_preferences.appearance)); restoredPrefs++; }
+                                  } catch { /* 偏好写入失败不影响主机恢复结果 */ }
+                                  if (restoredPrefs) prefNote = ` 已恢复 ${restoredPrefs} 组本地偏好，重新加载后生效。`;
+                                }
+                                setRestoreNeedsReload(restoredPrefs > 0);
+                                setRestoreReport(`主机导入 ${r.imported_servers} 台，跳过 ${r.skipped_servers} 台，${r.missing_credentials} 台需补充凭据。命令导入 ${r.imported_snippets} 条，跳过 ${r.skipped_snippets} 条。${prefNote}`);
                                 loadAll();
                               } catch (e: any) { notify(e.message); }
                             },
@@ -3178,7 +3352,14 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
               <div className="space-y-2.5 pt-1 border-t border-slate-100">
                 <div className="space-y-1">
                   <label className="text-slate-500">跳板机（可选）</label>
-                  <input value={nhProxyJump} onChange={(e) => setNhProxyJump(e.target.value)} placeholder="user@bastion:22" className="w-full mono px-3 py-2 rounded-lg border border-slate-200" />
+                  <input list="nh-jump-options" value={nhProxyJump} onChange={(e) => setNhProxyJump(e.target.value)} placeholder="user@bastion:22" className="w-full mono px-3 py-2 rounded-lg border border-slate-200" />
+                  <datalist id="nh-jump-options">
+                    {servers.filter((s) => s.id !== editingHostId).map((s) => {
+                      const hop = `${s.username}@${s.host}:${s.port}`;
+                      return <option key={s.id} value={hop}>{s.name}</option>;
+                    })}
+                  </datalist>
+                  <p className="text-[11px] leading-5 text-slate-400">可从已保存主机中选择（使用该主机自身的认证配置），也支持手动填写。</p>
                 </div>
                 <div className="space-y-1">
                   <label className="text-slate-500">远程文件起始目录</label>
@@ -3636,11 +3817,12 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
       {showPalette && <SessionPicker query={paletteQuery} setQuery={setPaletteQuery} close={()=>setShowPalette(false)}
         hosts={servers} recent={recent} snippets={snippets} quick={quickConnect} connect={openTerminalTab} add={openNewHostModal}
         copy={s=>copyText(s.command,'已复制命令')} actions={[
-          {label:'新增主机',run:()=>openNewHostModal()},
-          {label:'本地终端',run:openLocalTerminalTab},
-          {label:'远程文件',run:()=>showRemote('sftp')},
-          {label:'公钥管理',run:()=>showRemote('pubkeys')},
-          ...sidebarItems.map(it=>({label:it.label,run:()=>{setActiveTopTab('vaults');setNav(it.key);}}))
+          {label:'Vaults 工作台', keywords:['vaults', '工作台', '保险库', '主页', 'home'], run:()=>setActiveTopTab('vaults')},
+          {label:'新增主机', keywords:['host', 'add', 'new', '新建', '服务器'], run:()=>openNewHostModal()},
+          {label:'本地终端', keywords:['local', 'terminal', 'powershell', '本地'], run:openLocalTerminalTab},
+          {label:'远程文件', keywords:['sftp', 'files', '文件', '传输'], run:()=>showRemote('sftp')},
+          {label:'公钥管理', keywords:['pubkeys', 'authorized_keys', 'keys', '公钥'], run:()=>showRemote('pubkeys')},
+          ...sidebarItems.map(it=>({label:it.label, keywords:it.keywords, run:()=>{setActiveTopTab('vaults');setNav(it.key); if (it.key === 'logs') void loadAll();}}))
         ]}/>}
 
       {snippetMenu && (
@@ -3951,11 +4133,29 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
         </div>
       )}
 
-      {toast && (
-        <div role="status" className="fixed top-14 left-1/2 -translate-x-1/2 z-[100] pointer-events-none max-w-lg max-h-60 overflow-auto break-words px-3.5 py-2 rounded-lg bg-[#1B1F27] text-white text-xs font-medium shadow-lg">
-          {toast}
-        </div>
-      )}
+      <SessionCredentialGate />
+      {toast && (() => {
+        const toneStyle = toast.tone === 'error'
+          ? 'bg-red-600 text-white'
+          : toast.tone === 'warn'
+            ? 'bg-amber-500 text-slate-950'
+            : toast.tone === 'success'
+              ? 'bg-emerald-600 text-white'
+              : 'bg-[#1B1F27] text-white';
+        const ToastIcon = toast.tone === 'error' ? CircleAlert : toast.tone === 'warn' ? TriangleAlert : toast.tone === 'success' ? CircleCheck : Info;
+        return (
+          <div role="status" aria-live="polite"
+            className={`fixed top-14 left-1/2 -translate-x-1/2 z-[100] flex items-start gap-2 max-w-lg max-h-60 overflow-auto break-words px-3.5 py-2 rounded-lg shadow-lg text-xs font-medium ${toneStyle}`}>
+            <ToastIcon size={15} className="mt-0.5 shrink-0" aria-hidden="true" />
+            <span className="whitespace-pre-wrap">{toast.msg}</span>
+            <button type="button" title="关闭提示" aria-label="关闭提示"
+              onClick={() => { window.clearTimeout(toastTimer.current); setToast(null); }}
+              className="shrink-0 -mr-1 p-0.5 rounded hover:bg-black/15">
+              <X size={13} />
+            </button>
+          </div>
+        );
+      })()}
     </div>
   );
 }

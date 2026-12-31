@@ -3,6 +3,8 @@ use super::*;
 #[derive(Deserialize)]
 pub(super) struct BackupExportReq {
     passphrase: String,
+    #[serde(default)]
+    preferences: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -19,6 +21,8 @@ struct BackupConfig {
     servers: Vec<ServerUpsertReq>,
     #[serde(default)]
     snippets: Vec<SnippetUpsertReq>,
+    #[serde(default)]
+    local_preferences: Option<serde_json::Value>,
 }
 
 fn db_error(_: rusqlite::Error) -> (StatusCode, Json<serde_json::Value>) {
@@ -70,7 +74,7 @@ pub(super) async fn export_backup(
             "请设置至少 8 个字符的备份口令",
         ));
     }
-    let data = {
+    let mut data = {
         let conn = state
             .db
             .lock()
@@ -82,6 +86,15 @@ pub(super) async fn export_backup(
             )
         })?
     };
+    if let Some(preferences) = req.preferences {
+        if !preferences.is_object() || preferences.to_string().len() > 2 * 1024 * 1024 {
+            return Err(err_resp(
+                StatusCode::BAD_REQUEST,
+                "本地偏好数据格式无效或超过 2 MiB",
+            ));
+        }
+        data["local_preferences"] = preferences;
+    }
     let payload = data.to_string();
     if payload.len() > 11 * 1024 * 1024 {
         return Err(err_resp(
@@ -184,6 +197,7 @@ fn restore(conn: &mut Connection, backup: BackupConfig, commit: bool) -> ApiResu
         "missing_credentials": missing_credentials,
         "imported_snippets": imported_snippets,
         "skipped_snippets": backup.snippets.len() - imported_snippets,
+        "local_preferences": backup.local_preferences,
     }))
 }
 
@@ -223,6 +237,27 @@ pub(super) async fn import_backup(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_reports_local_preferences_without_touching_hosts() {
+        let mut conn = crate::db::init_db(":memory:", "isolated-test-prefs").unwrap();
+        let payload = json!({
+            "version": 2,
+            "servers": [],
+            "snippets": [],
+            "local_preferences": {
+                "forwards": [{"name":"数据库预览","listen":15432}],
+                "workspaces": [{"name":"巡检"}],
+                "appearance": {"fontSize": 15}
+            }
+        });
+        let report = restore(&mut conn, serde_json::from_value(payload).unwrap(), false).unwrap();
+        assert_eq!(report["preview"], true);
+        assert_eq!(report["local_preferences"]["appearance"]["fontSize"], 15);
+        assert_eq!(report["local_preferences"]["forwards"][0]["listen"], 15432);
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM servers", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0);
+    }
 
     #[test]
     fn rollback_invalid_backup_and_restore_v1_v2_without_overwrites() {
