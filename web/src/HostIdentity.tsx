@@ -4,7 +4,6 @@ import { apiFetch, type ServerItem } from './api';
 
 type Entry = { marker:'host'|'authority'|'revoked'; algorithm:string; fingerprint:string };
 type Lookup = { host:string; port:number; records:Entry[]; incomplete:boolean };
-const label = { host:'主机公钥', authority:'证书颁发机构', revoked:'已撤销' };
 
 export function HostIdentity({server, copy, ask, notify}: {
   server:ServerItem;
@@ -12,6 +11,7 @@ export function HostIdentity({server, copy, ask, notify}: {
   ask:(options:{title:string;message:string;confirmText?:string;danger?:boolean;onConfirm:()=>void|Promise<void>})=>void;
   notify:(message:string)=>void;
 }) {
+  const label = { host: '主机公钥', authority: '证书颁发机构', revoked: '已撤销' };
   const [result, setResult] = useState<Lookup>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');

@@ -3,8 +3,10 @@ import ReactDOM from 'react-dom/client';
 import App from './App';
 import './index.css';
 import { initTheme } from './theme';
+import { initLanguage } from './i18n';
 
 initTheme();
+initLanguage();
 
 class RecoveryBoundary extends React.Component<React.PropsWithChildren,{failed:boolean}> {
   state={failed:false};

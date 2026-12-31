@@ -185,7 +185,7 @@ export const PubkeysView: React.FC<PubkeysViewProps> = ({
       );
       const isTemp = Boolean(matchedManaged?.expires_at);
       const paired = Boolean(matchedLocal || matchedManaged);
-      const needsRemark = Boolean(k.raw_line && k.algorithm !== '非标准行' && isLegacyDefaultComment(k.comment));
+      const needsRemark = Boolean(k.raw_line && k.algorithm !== '非标准行' && isLegacyDefaultComment(k.comment)); // i18n-ignore
       return {
         uid,
         entry: k,
@@ -948,7 +948,7 @@ export const PubkeysView: React.FC<PubkeysViewProps> = ({
           <aside className="w-[340px] bg-white border-l border-slate-200 flex flex-col shrink-0 min-h-0">
             {drawerMode === 'detail' && selectedItem && (() => {
               const { entry: k, matchedLocal, matchedManaged, isExpired, isTemp } = selectedItem;
-              const editable = Boolean(k.raw_line && k.algorithm !== '非标准行');
+              const editable = Boolean(k.raw_line && k.algorithm !== '非标准行'); // i18n-ignore
               const commentDirty = editComment.trim() !== (k.comment || '').trim();
 
               return (

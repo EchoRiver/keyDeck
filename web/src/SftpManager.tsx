@@ -15,7 +15,6 @@ const compare=(a:Entry,b:Entry)=>Number(b.kind==='dir')-Number(a.kind==='dir')||
 const join=(parent:string,name:string)=>parent.replace(/\/+$/,'')+'/'+name;
 const parent=(path:string)=>path.replace(/\/[^/]+\/?$/,'')||'/';
 const busy=(t:Task)=>['queued','running','paused'].includes(t.state);
-const label={queued:'等待中',running:'传输中',paused:'已暂停',failed:'失败',done:'已完成',cancelled:'已取消'};
 type Running={id:number;abort:AbortController;paused:boolean;wake?:()=>void};
 type Local=Entry&{path?:string;file?:File;handle?:FileSystemFileHandle|FileSystemDirectoryHandle};
 type LocalFsResp={
@@ -66,6 +65,7 @@ function FileRows({items,remote,row}:{items:Local[];remote:boolean;row:(item:Loc
 }
 
 export function SftpManager({owner,recoveryOpen,showRecovery,onCount,focusFiles,server,servers,change,hostColor,visible,legacy,onPreview,ask,notify,onBusy}:Props){
+  const label: Record<Task['state'], string> = { queued: '等待中', running: '传输中', paused: '已暂停', failed: '失败', done: '已完成', cancelled: '已取消' };
   const [directory,setDirectory]=useState<Directory>();
   const [path,setPath]=useState('.');
   const [filter,setFilter]=useState('');

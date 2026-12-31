@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Archive, Clock, Keyboard, Monitor, MonitorCog, Moon, Palette, Settings as SettingsIcon, ShieldCheck, Sun, Terminal } from 'lucide-react';
+import { Archive, Clock, Globe, Keyboard, Monitor, MonitorCog, Moon, Palette, Settings as SettingsIcon, ShieldCheck, Sun, Terminal } from 'lucide-react';
 import {
   changeAppearance,
   fontChoices,
@@ -9,13 +9,18 @@ import {
   type Appearance,
 } from './terminalAppearance';
 import { setThemeMode, useThemeMode, type ThemeMode } from './theme';
+import { setLanguage, useLanguage, type Language } from './i18n';
 
 interface SettingsProps {
   onOpenBackup: () => void;
   onOpenLogs: () => void;
 }
 
-const shortcuts: [string, string][] = [
+
+const selectClass = 'rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-700 outline-none focus:border-[#1A85FF] focus:ring-2 focus:ring-[#1A85FF]/15';
+
+export function Settings({ onOpenBackup, onOpenLogs }: SettingsProps) {
+  const shortcuts: [string, string][] = [
   ['新建会话 / 快速查找', 'Ctrl K'],
   ['工作空间', 'Ctrl Alt W'],
   ['切换标签', 'Ctrl Alt ← / →'],
@@ -25,12 +30,9 @@ const shortcuts: [string, string][] = [
   ['搜索终端', 'Ctrl F'],
   ['终端字号', 'Ctrl + / - / 0'],
 ];
-
-const selectClass = 'rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-700 outline-none focus:border-[#1A85FF] focus:ring-2 focus:ring-[#1A85FF]/15';
-
-export function Settings({ onOpenBackup, onOpenLogs }: SettingsProps) {
   const prefs = useAppearance();
   const themeMode = useThemeMode();
+  const language = useLanguage();
   const [version, setVersion] = useState('');
 
   useEffect(() => {
@@ -51,6 +53,35 @@ export function Settings({ onOpenBackup, onOpenLogs }: SettingsProps) {
       </div>
 
       <div className="p-6 max-w-3xl space-y-4">
+        <section className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+          <div className="flex items-center gap-2">
+            <Globe size={16} className="text-slate-500" />
+            <h2 className="text-sm font-semibold text-slate-900">语言</h2>
+            <span className="text-slate-400">界面文案立即切换，偏好保存在本机</span>
+          </div>
+          <div className="grid gap-2 sm:grid-cols-2" role="group" aria-label="界面语言">
+            {([['zh', '简体中文', '使用中文界面'], ['en', 'English', '切换到英文界面']] as [Language, string, string][]).map(([id, title, description]) => {
+              const active = language === id;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => setLanguage(id)}
+                  className={'flex items-center justify-between gap-3 rounded-xl border px-3.5 py-3 text-left transition ' + (active ? 'border-[#1A85FF] bg-[#E8F2FF] text-[#0B5ED7]' : 'border-slate-200 text-slate-700 hover:bg-slate-50')}
+                >
+                  <span className="min-w-0">
+                    <span className="block text-[13px] font-medium">{title}</span>
+                    <span className="block text-[11px] opacity-70 leading-4">{description}</span>
+                  </span>
+                  <span className={'h-4 w-4 shrink-0 rounded-full border-2 ' + (active ? 'border-[#1A85FF] bg-[#1A85FF] shadow-[inset_0_0_0_2px_white]' : 'border-slate-300')} aria-hidden="true" />
+                </button>
+              );
+            })}
+          </div>
+          <p className="text-[11px] leading-5 text-slate-400">仅切换界面文案与操作提示；终端输出、服务器返回内容和命令内容不会被翻译。</p>
+        </section>
+
         <section className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
           <div className="flex items-center gap-2">
             <Sun size={16} className="text-slate-500" />
@@ -100,7 +131,7 @@ export function Settings({ onOpenBackup, onOpenLogs }: SettingsProps) {
                 value={prefs.palette}
                 onChange={(e) => patch({ palette: e.target.value as Appearance['palette'] })}
               >
-                {paletteChoices.map((choice) => (
+                {paletteChoices().map((choice) => (
                   <option key={choice.id} value={choice.id}>{choice.name}</option>
                 ))}
               </select>
@@ -114,7 +145,7 @@ export function Settings({ onOpenBackup, onOpenLogs }: SettingsProps) {
                 value={prefs.fontFamily}
                 onChange={(e) => patch({ fontFamily: e.target.value })}
               >
-                {fontChoices.map((choice) => (
+                {fontChoices().map((choice) => (
                   <option key={choice.id} value={choice.id}>{choice.name}</option>
                 ))}
               </select>

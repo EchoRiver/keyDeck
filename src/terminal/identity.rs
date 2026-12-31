@@ -433,12 +433,16 @@ fn stage_key(key: PrivateKey) -> Result<(NamedTempFile, String), String> {
     Ok((file, phrase))
 }
 
+pub(super) fn ssh_debug_log() -> Option<tempfile::TempPath> {
+    NamedTempFile::new().ok().map(NamedTempFile::into_temp_path)
+}
+
 pub(crate) struct Login {
     args: Vec<String>,
     master_env: String,
     env: Vec<(&'static str, OsString)>,
     responder: Option<tokio::task::JoinHandle<()>>,
-    debug_log: Option<NamedTempFile>,
+    debug_log: Option<tempfile::TempPath>,
 }
 
 impl Drop for Login {
@@ -615,13 +619,13 @@ impl Login {
         let need_askpass = prompts.password.is_some() || prompts.key_password.is_some() || trust_askpass;
         // 仅交互式终端附加调试日志（写入临时文件，不进入终端输出），用于判断 SSH 认证结果
         let debug_log = if interactive && trust.is_some() {
-            NamedTempFile::new().ok()
+            ssh_debug_log()
         } else {
             None
         };
         let debug_log_arg = debug_log
             .as_ref()
-            .and_then(|file| file.path().to_str())
+            .and_then(|path| path.to_str())
             .map(str::to_owned);
         let mut login = Self {
             args: ssh_args(
@@ -676,7 +680,7 @@ impl Login {
     pub fn debug_log_path(&self) -> Option<std::path::PathBuf> {
         self.debug_log
             .as_ref()
-            .map(|file| file.path().to_path_buf())
+            .map(|path| path.to_path_buf())
     }
 
     pub fn apply_process(&self, cmd: &mut tokio::process::Command) {

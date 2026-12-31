@@ -166,8 +166,8 @@ pub async fn quick_terminal_ws(
     let user = terminal_user(&state, &headers)
         .ok_or_else(|| (StatusCode::UNAUTHORIZED, Json(json!({"error":"未授权"}))))?;
     // 临时对话连接同样记录调试日志，用于判断认证是否成功
-    let quick_log = tempfile::NamedTempFile::new().ok();
-    let quick_log_path = quick_log.as_ref().map(|file| file.path().to_path_buf());
+    let quick_log = identity::ssh_debug_log();
+    let quick_log_path = quick_log.as_ref().map(|path| path.to_path_buf());
     let mut args = target
         .arguments()
         .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({"error":e}))))?;

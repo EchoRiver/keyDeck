@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { t } from './i18n';
 import { ArrowRight, Clock, Download, Folder, FolderOpen, KeyRound, LayoutGrid, List, Pencil, Pin, Plus, RefreshCw, Search, Server, Settings2, Star, Terminal, Trash2, X } from 'lucide-react';
 import type { ServerItem, SnippetItem } from './api';
 
@@ -6,9 +7,23 @@ export function endpoint(s: ServerItem) {
   const host = s.host.includes(':') && !s.host.startsWith('[') ? '['+s.host+']' : s.host;
   return s.username+'@'+host+':'+s.port;
 }
-export const environment: Record<string,string> = {prod:'生产', staging:'预发布', test:'测试', dev:'开发', other:'其他'};
+export function groupLabel(name: string): string {
+  return name === '默认分组' ? t('默认分组') : name; // i18n-ignore
+}
+
+export const environmentKeys = ['prod', 'staging', 'test', 'dev', 'other'] as const;
+export function environmentLabel(key: string): string {
+  switch (key) {
+    case 'prod': return '生产';
+    case 'staging': return '预发布';
+    case 'test': return '测试';
+    case 'dev': return '开发';
+    case 'other': return '其他';
+    default: return '';
+  }
+}
 export function matchesHost(s: ServerItem, q: string) {
-  const values = [s.name, endpoint(s), s.group_name, s.note, s.env, environment[s.env]].join(' ').toLowerCase();
+  const values = [s.name, endpoint(s), s.group_name, s.note, s.env, environmentLabel(s.env)].join(' ').toLowerCase();
   return q.toLowerCase().trim().split(/\s+/).every(word => values.includes(word));
 }
 
@@ -126,7 +141,7 @@ export function Hosts(p: HostsProps) {
         </div>
         <select aria-label="按环境筛选" value={p.env} onChange={e=>p.setEnv(e.target.value)} className="rounded-lg border border-slate-200 px-3 bg-white">
           <option value="">所有环境</option>
-          {Array.from(new Set(p.servers.map(s=>s.env))).map(k=><option key={k} value={k}>{environment[k]||k}</option>)}
+          {Array.from(new Set(p.servers.map(s=>s.env))).map(k=><option key={k} value={k}>{environmentLabel(k)||k}</option>)}
         </select>
         <div className="flex items-center bg-slate-100 p-1 rounded-lg">
           <button title="卡片视图" className={toggle(!p.list)} onClick={()=>p.changeView('grid')}><LayoutGrid size={15}/></button>
@@ -140,7 +155,7 @@ export function Hosts(p: HostsProps) {
         {!!p.groups.length && <span className="h-4 border-l border-slate-200 mx-1"/>}
         {p.groups.map(([g,n])=><div key={g} className="flex items-center">
           <button className={toggle(p.group===g)} onClick={()=>p.selectGroup(p.group===g?null:g)}>
-            <Folder size={14}/><span className="truncate max-w-36" title={g}>{g}</span><span className="text-xs opacity-75">{n}</span>
+            <Folder size={14}/><span className="truncate max-w-36" title={g}>{groupLabel(g)}</span><span className="text-xs opacity-75">{n}</span>
           </button>
           {p.group===g && <button className="kd-toggle" title="重命名分组" onClick={()=>p.rename(g)}><Pencil size={13}/></button>}
         </div>)}
@@ -197,7 +212,7 @@ export function Hosts(p: HostsProps) {
                 setPicked(new Set());
               }}>
               <option value="">设置环境…</option>
-              {Object.entries(environment).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+              {environmentKeys.map((k) => <option key={k} value={k}>{environmentLabel(k)}</option>)}
             </select>
             <button type="button" className="ml-auto text-slate-600 hover:text-slate-900" onClick={() => { setPicked(new Set()); setBatchGroupOpen(false); }}>取消选择</button>
             <button type="button" className="px-2.5 py-1.5 rounded-lg bg-red-600 text-white hover:bg-red-700"
@@ -225,8 +240,8 @@ export function Hosts(p: HostsProps) {
               </div>
               {!p.list && <div className="truncate text-slate-500 text-xs h-4 mt-3" title={s.note}>{s.note}</div>}
               <div className={'flex items-center gap-1 '+(p.list?'':'mt-4 border-t border-slate-100 pt-3')}>
-                <span className={'rounded px-1.5 py-0.5 text-[11px] '+(s.env==='prod'?'text-orange-800 bg-orange-50':'bg-slate-100 text-slate-600')}>{environment[s.env]||s.env}</span>
-                <span className="min-w-0 truncate flex-1 text-xs text-slate-500 mx-1 max-w-32" title={s.group_name}>{s.group_name}</span>
+                <span className={'rounded px-1.5 py-0.5 text-[11px] '+(s.env==='prod'?'text-orange-800 bg-orange-50':'bg-slate-100 text-slate-600')}>{environmentLabel(s.env)||s.env}</span>
+                <span className="min-w-0 truncate flex-1 text-xs text-slate-500 mx-1 max-w-32" title={s.group_name}>{groupLabel(s.group_name)}</span>
                 <button className="kd-toggle ml-auto" title="编辑主机" onClick={()=>p.edit(s)}><Pencil size={14}/></button>
                 <button className="kd-toggle" title="管理主机" onClick={()=>p.manage(s)}><Settings2 size={15}/></button>
                 <button className="kd-toggle selected" title={'连接 '+endpoint(s)} onClick={()=>p.connect(s)}>连接<ArrowRight size={13}/></button>

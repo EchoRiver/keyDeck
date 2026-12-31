@@ -32,8 +32,8 @@ export function promptSessionCredential(server: ServerItem, message: string): Pr
 
 export function sessionCredentialNeeded(server: ServerItem | undefined, errorMessage: string): boolean {
   if (!server || server.temporary) return false;
-  if (errorMessage.includes('后台操作需保存登录密码')) return true;
-  if (errorMessage.includes('SSH 认证失败') && server.auth_type !== 'key' && !server.has_password) return true;
+  if (errorMessage.includes('后台操作需保存登录密码')) return true; // i18n-ignore
+  if (errorMessage.includes('SSH 认证失败') && server.auth_type !== 'key' && !server.has_password) return true; // i18n-ignore
   return false;
 }
 

@@ -11,15 +11,7 @@ import { appearanceOptions, changeAppearance, fontChoices, paletteChoices, useAp
 import { HostKeyReview, parseRequest, type TrustRequest } from './HostKeyReview';
 import { canInsert, hasUnsafeControls, reviewedInput } from './terminalModel';
 
-const states = {
-  trust: ['待核对指纹', 'bg-amber-400'],
-  connecting: ['正在连接', 'bg-amber-400 animate-pulse'],
-  auth: ['认证中', 'bg-sky-400 animate-pulse'],
-  connected: ['运行中', 'bg-emerald-400'],
-  closed: ['已断开', 'bg-slate-400'],
-  error: ['连接异常', 'bg-red-400'],
-};
-export type TerminalStatus = keyof typeof states;
+export type TerminalStatus = 'trust' | 'connecting' | 'auth' | 'connected' | 'closed' | 'error';
 type Review = { title: string; text: string; danger: boolean; fromSnippet: boolean };
 type Action = 'disconnect' | 'reconnect' | 'close' | 'switch';
 interface TerminalPaneProps {
@@ -41,9 +33,6 @@ interface TerminalPaneProps {
 const tool = 'shrink-0 inline-flex items-center justify-center rounded-md w-7 h-7 text-slate-300 hover:text-white hover:bg-white/10 focus-visible:ring-1 focus-visible:ring-blue-400';
 const menuItem = 'w-full flex items-center gap-2 px-2 py-2 text-left hover:bg-slate-700 rounded';
 const field = 'bg-[#10243A] text-slate-100 rounded-md border border-slate-600 focus:border-sky-400 outline-none';
-const actionNames: Record<Action, string> = {
-  disconnect: '断开连接', reconnect: '重新连接', close: '关闭窗格', switch: '切换会话',
-};
 
 export const TerminalPane: React.FC<TerminalPaneProps> = ({
   server, mode = 'ssh', snippets = [], onNotify, onOpenDetails, onOpenExternal,
@@ -76,6 +65,17 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   const [shellReady, setShellReady] = useState(isLocal);
   const prefs = useAppearance();
   const options = appearanceOptions(prefs);
+  const states: Record<TerminalStatus, [string, string]> = {
+    trust: ['待核对指纹', 'bg-amber-400'],
+    connecting: ['正在连接', 'bg-amber-400 animate-pulse'],
+    auth: ['认证中', 'bg-sky-400 animate-pulse'],
+    connected: ['运行中', 'bg-emerald-400'],
+    closed: ['已断开', 'bg-slate-400'],
+    error: ['连接异常', 'bg-red-400'],
+  };
+  const actionNames: Record<Action, string> = {
+    disconnect: '断开连接', reconnect: '重新连接', close: '关闭窗格', switch: '切换会话',
+  };
   const endpoint = isLocal ? '本地 PowerShell' : server && `${server.username}@${server.host}:${server.port}`;
   const target = isLocal ? endpoint : `${server?.name} · ${endpoint}`;
   const closed = status === 'closed' || status === 'error';
@@ -618,13 +618,13 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
               <label className="flex items-center justify-between">配色
                 <select className={field + ' p-1 w-28'} value={prefs.palette}
                   onChange={e => changeAppearance({ palette: e.target.value as Appearance['palette'] })}>
-                  {paletteChoices.map(choice => <option key={choice.id} value={choice.id}>{choice.name}</option>)}
+                  {paletteChoices().map(choice => <option key={choice.id} value={choice.id}>{choice.name}</option>)}
                 </select>
               </label>
               <label className="flex items-center justify-between">字体
                 <select className={field + ' p-1 w-32'} value={prefs.fontFamily}
                   onChange={e => changeAppearance({ fontFamily: e.target.value })}>
-                  {fontChoices.map(choice => <option key={choice.id} value={choice.id}>{choice.name}</option>)}
+                  {fontChoices().map(choice => <option key={choice.id} value={choice.id}>{choice.name}</option>)}
                 </select>
               </label>
               <div className="flex items-center justify-between">字号

@@ -1,6 +1,24 @@
 use super::*;
 use crate::crypto::generate_secret;
 
+#[cfg(windows)]
+#[test]
+fn ssh_debug_log_allows_exclusive_reopen_and_cleans_up() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let log = ssh_debug_log().expect("create SSH debug log");
+    let path = log.to_path_buf();
+    let writer = std::fs::OpenOptions::new()
+        .append(true)
+        .share_mode(0)
+        .open(&path)
+        .expect("the parent must not hold the log open when OpenSSH starts");
+    drop(writer);
+    assert!(path.exists());
+    drop(log);
+    assert!(!path.exists());
+}
+
 fn host(auth: &str) -> ServerView {
     ServerView {
         id: "test".into(),

@@ -5,20 +5,18 @@ import {binding,identity,readableError,readLocal,saveLocal,serviceSocket,type Se
 import {HostKeyReview,parseRequest,type TrustRequest} from './HostKeyReview';
 import {promptSessionCredential,sessionCredentialNeeded} from './sessionCredential';
 
-const titles={local:'本地转发',remote:'远程转发',dynamic:'动态代理'};
-const autoStopChoices:[number,string][]=[[0,'手动关闭'],[30,'30 分钟'],[120,'2 小时'],[480,'8 小时']];
-type Mode=keyof typeof titles;
+const TITLES = ['local', 'remote', 'dynamic'] as const;
+type Mode = (typeof TITLES)[number];
 type Rule={id:string;name:string;serverId:string;bound:string;action:Mode;listen:number;destination:string;target_port:number;autoStopMinutes?:number;autoStart?:boolean};
 type Runtime={state:'starting'|'running'|'error'|'stopping';info?:string;expiresAt?:number};
 const valid=(r:Rule)=>typeof r.id==='string'&&typeof r.name==='string'&&typeof r.serverId==='string'&&typeof r.bound==='string'&&
-  Object.hasOwnProperty.call(titles,r.action)&&Number.isInteger(r.listen)&&r.listen>0&&r.listen<=65535&&
+  (TITLES as readonly string[]).includes(r.action)&&Number.isInteger(r.listen)&&r.listen>0&&r.listen<=65535&&
   (r.autoStopMinutes===undefined||(Number.isInteger(r.autoStopMinutes)&&r.autoStopMinutes>=0&&r.autoStopMinutes<=1440))&&
   (r.autoStart===undefined||typeof r.autoStart==='boolean')&&
   (r.action==='dynamic'||(typeof r.destination==='string'&&!!r.destination.trim()&&Number.isInteger(r.target_port)&&r.target_port>0&&r.target_port<=65535));
 const address=(r:Rule)=>'127.0.0.1:'+r.listen;
 const entryUrl=(r:Rule)=>r.action==='dynamic'?'socks5://'+address(r):address(r);
 const dest=(r:Rule)=>r.action==='dynamic'?'SOCKS 5':(r.destination.includes(':')?'['+r.destination+']':r.destination)+':'+r.target_port;
-const names={starting:'正在启动',running:'监听中',error:'未建立',stopping:'停止中'};
 const field='mt-1.5 w-full min-w-0 px-3 py-2 border border-slate-200 rounded-lg text-[13px] font-normal bg-white';
 type Props=ServiceProps&{visible:boolean;storage:string;autoStartFor?:{serverId:string;seq:number}|null};
 
@@ -33,6 +31,9 @@ function formatRemaining(expiresAt:number,now:number){
 }
 
 export function PortForwards({visible,servers,storage,notify,ask,onBusy,autoStartFor}:Props){
+  const titles: Record<Mode, string> = { local: '本地转发', remote: '远程转发', dynamic: '动态代理' };
+  const names: Record<Runtime['state'], string> = { starting: '正在启动', running: '监听中', error: '未建立', stopping: '停止中' };
+  const autoStopChoices: [number, string][] = [[0, '手动关闭'], [30, '30 分钟'], [120, '2 小时'], [480, '8 小时']];
   const [rules,setRules]=useState<Rule[]>(()=>readLocal<Rule>(storage,valid));
   const [draft,setDraft]=useState<Rule>();
   const [status,setStatus]=useState<Record<string,Runtime>>({});

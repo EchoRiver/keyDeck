@@ -38,7 +38,7 @@ import {
   CircleAlert,
   Info,
 } from 'lucide-react';
-import { Network, PanelsTopLeft } from 'lucide-react';
+import { ArrowLeft, Network, PanelsTopLeft } from 'lucide-react';
 import UpdateNotice from './UpdateNotice';
 import { auditNote } from './KeyAudit';
 import { PubkeysView, type DeployTrigger } from './PubkeysView';
@@ -47,10 +47,11 @@ import { SftpManager } from './SftpManager';
 import { RunCommand } from './RunCommand';
 import { AccessGate, desktop } from './AccessGate';
 import { HostIdentity } from './HostIdentity';
-import { Hosts, SessionPicker, endpoint, matchesHost, parseTarget, environment, type Target } from './Hosts';
+import { Hosts, SessionPicker, endpoint, matchesHost, parseTarget, environmentKeys, environmentLabel, groupLabel, type Target } from './Hosts';
 import { Workspaces } from './Workspaces';
 import { KeychainView } from './KeychainView';
 import { Settings as SettingsView } from './Settings';
+import { t, useLanguage } from './i18n';
 import { SessionCredentialGate } from './sessionCredential';
 import { savedLayouts, type SessionLayout, type WorkspacePreset } from './terminalModel';
 import { readLocal, saveLocal, readableError } from './serviceChannel';
@@ -73,9 +74,9 @@ type ToastTone = 'info' | 'success' | 'warn' | 'error';
 type ToastState = { id: number; msg: string; tone: ToastTone };
 
 function toastToneFor(msg: string): ToastTone {
-  if (/失败|错误|无法|不可用|异常|拒绝|超时|无效|未找到|不一致|冲突/.test(msg)) return 'error';
-  if (/警告|注意|即将|已取消|请先|请检查|请确认|需要|仍/.test(msg)) return 'warn';
-  if (/已复制|已保存|已添加|已删除|已完成|成功|已恢复|已导入|已打开|已更新|已清理/.test(msg)) return 'success';
+  if (/失败|错误|无法|不可用|异常|拒绝|超时|无效|未找到|不一致|冲突|failed|cannot|can't|unable|invalid|denied|timeout|timed out|not found|mismatch|conflict|refused|rejected|unavailable|error/i.test(msg)) return 'error';
+  if (/警告|注意|即将|已取消|请先|请检查|请确认|需要|仍|warning|cancel|please first|not ready|attention|expired|required/i.test(msg)) return 'warn';
+  if (/已复制|已保存|已添加|已删除|已完成|成功|已恢复|已导入|已打开|已更新|已清理|copied|saved|added|deleted|completed|success|restored|imported|opened|updated|cleaned/i.test(msg)) return 'success';
   return 'info';
 }
 type AuthType = 'key' | 'password' | 'key_and_password';
@@ -121,7 +122,13 @@ function hostColor(name: string) {
   return HOST_COLORS[h % HOST_COLORS.length];
 }
 
-const AUDIT_ACTION_LABELS: Record<string, string> = {
+function snippetCategoryLabel(cat: string): string {
+  return cat === '常规运维' ? t('常规运维') : cat; // i18n-ignore
+}
+
+function auditActionLabel(action: string): string {
+  const AUDIT_ACTION_LABELS: Record<string, string> = {
+
   'auth.login': '登录系统',
   'auth.logout': '退出登录',
   'sftp.discard': '清理 SFTP 临时文件',
@@ -173,9 +180,7 @@ const AUDIT_ACTION_LABELS: Record<string, string> = {
   'file.rollback': '回滚文件',
   'backup.export': '导出加密备份',
   'backup.import': '导入加密备份',
-};
-
-function auditActionLabel(action: string): string {
+  };
   return AUDIT_ACTION_LABELS[action] || action;
 }
 
@@ -220,6 +225,7 @@ function formatAuditDateParts(iso: string): { date: string; time: string } {
 }
 
 export default function App() {
+  useLanguage();
   return <AccessGate>{(user, logout) => <Workspace user={user} logout={logout} />}</AccessGate>;
 }
 
@@ -341,12 +347,12 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
   const snippetCategories = useMemo(() => {
     const counts = new Map<string, number>();
     for (const sn of snippets) {
-      const cat = (sn.category || '常规运维').trim() || '常规运维';
+      const cat = (sn.category || '常规运维').trim() || '常规运维'; // i18n-ignore
       counts.set(cat, (counts.get(cat) || 0) + 1);
     }
     return Array.from(counts.entries()).sort((a, b) => {
-      if (a[0] === '常规运维') return -1;
-      if (b[0] === '常规运维') return 1;
+      if (a[0] === '常规运维') return -1; // i18n-ignore
+      if (b[0] === '常规运维') return 1; // i18n-ignore
       return a[0].localeCompare(b[0], 'zh-CN');
     });
   }, [snippets]);
@@ -411,7 +417,7 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
   const [nhIdentityPath, setNhIdentityPath] = useState('');
   const [nhPw, setNhPw] = useState('');
   const [nhClearPw, setNhClearPw] = useState(false);
-  const [nhGroup, setNhGroup] = useState('默认分组');
+  const [nhGroup, setNhGroup] = useState('默认分组'); // i18n-ignore
   const [nhEnv, setNhEnv] = useState('dev');
   const [nhProxyJump, setNhProxyJump] = useState('');
   const [nhDefaultDir, setNhDefaultDir] = useState('');
@@ -535,7 +541,7 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
   const [editingSnippetId, setEditingSnippetId] = useState<string | null>(null);
   const [snName, setSnName] = useState('');
   const [snCommand, setSnCommand] = useState('');
-  const [snCategory, setSnCategory] = useState('常规运维');
+  const [snCategory, setSnCategory] = useState('常规运维'); // i18n-ignore
   const [snRisk, setSnRisk] = useState<'safe' | 'danger'>('safe');
   const [snDesc, setSnDesc] = useState('');
   const [runSnippetTarget, setRunSnippetTarget] = useState<SnippetItem | null>(null);
@@ -896,7 +902,7 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
     setEditingSnippetId(sn.id);
     setSnName(sn.name);
     setSnCommand(sn.command);
-    setSnCategory(sn.category || '常规运维');
+    setSnCategory(sn.category || '常规运维'); // i18n-ignore
     setSnRisk(sn.risk_level === 'danger' ? 'danger' : 'safe');
     setSnDesc(sn.description || '');
     setShowSnippetModal(true);
@@ -940,7 +946,7 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
     setNhIdentityPath('');
     setNhPw('');
     setNhClearPw(false);
-    setNhGroup(selectedGroup || '默认分组');
+    setNhGroup(selectedGroup || '默认分组'); // i18n-ignore
     setNhEnv('dev');
     setNhProxyJump('');
     setNhDefaultDir('');
@@ -986,7 +992,7 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
     }
     setNhPw('');
     setNhClearPw(false);
-    setNhGroup(s.group_name || '默认分组');
+    setNhGroup(s.group_name || '默认分组'); // i18n-ignore
     setNhEnv(s.env || 'dev');
     setNhProxyJump(s.proxy_jump || '');
     setNhDefaultDir(s.default_dir || '');
@@ -1056,7 +1062,7 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
       identity_file_path: usesKey ? identityPath : null,
       password: usesPw && !nhClearPw && nhPw ? nhPw : undefined,
       clear_password: usesPw ? nhClearPw : true,
-      group_name: nhGroup.trim() || '默认分组',
+      group_name: nhGroup.trim() || '默认分组', // i18n-ignore
       env: nhEnv || 'dev',
       is_pinned: servers.find(s=>s.id===editingHostId)?.is_pinned ?? false,
       proxy_jump: nhProxyJump.trim() || null,
@@ -1659,6 +1665,10 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
             ) : (
             <div className="bg-white border-b border-slate-200 px-6 py-3 flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-3 min-w-0">
+                <button type="button" className="kd-action shrink-0 text-xs"
+                  onClick={() => { setNav('hosts'); setActiveTopTab('vaults'); }}>
+                  <ArrowLeft size={15} aria-hidden="true" /><span>返回主机列表</span>
+                </button>
                 <div className="w-9 h-9 rounded-lg flex items-center justify-center text-white shrink-0" style={{ backgroundColor: hostColor(activeHost.name) }}>
                   <Server className="w-4 h-4" />
                 </div>
@@ -1668,12 +1678,6 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
                 </div>
               </div>
               <div className="flex flex-wrap items-center gap-2 text-xs">
-                <button
-                  onClick={() => openTerminalTab(activeHost)}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0D1D2F] text-white hover:bg-[#162C46] font-medium"
-                >
-                  <Terminal className="w-3.5 h-3.5 text-[#FACC15]" /> 内置终端
-                </button>
                 <button
                   onClick={() => {
                     setSelectedHostId(activeHost.id);
@@ -1686,25 +1690,11 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
                 </button>
                 <button
                   onClick={() => showRemote('pubkeys')} className="kd-action">公钥管理</button>
-                <button onClick={() => openExternalTerminal(activeHost)}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-medium"
-                >
-                  外部终端
-                </button>
                 <button
                   onClick={() => openEditHostModal(activeHost)}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-medium"
                 >
                   <Pencil className="w-3.5 h-3.5" /> 编辑
-                </button>
-                <button
-                  onClick={async () => {
-                    try { const r = await apiFetch<{ message: string }>(`/api/v1/servers/${activeHost.id}/test`, { method: 'POST' });
-                    notify(activeHost.name+' · '+r.message); } catch(err:any){notify(err.message);}
-                  }}
-                  className="px-3 py-1.5 rounded-lg bg-[#1A85FF] text-white font-medium hover:bg-[#1474E6]"
-                >
-                  检查 TCP 端口
                 </button>
               </div>
             </div>
@@ -1733,9 +1723,9 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
                   <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-2.5 text-xs">
                     <div className="flex items-center justify-between">
                       <span className="text-sm font-semibold">主机档案</span>
-                      <span className="rounded bg-slate-100 text-slate-600 px-2 py-1">{environment[activeHost.env] || activeHost.env}</span>
+                      <span className="rounded bg-slate-100 text-slate-600 px-2 py-1">{environmentLabel(activeHost.env) || activeHost.env}</span>
                     </div>
-                    <div className="flex justify-between"><span className="text-slate-500">分组</span><span>{activeHost.group_name}</span></div>
+                    <div className="flex justify-between"><span className="text-slate-500">分组</span><span>{groupLabel(activeHost.group_name)}</span></div>
                     <div className="flex justify-between"><span className="text-slate-500">主机</span><span className="mono">{activeHost.host}:{activeHost.port}</span></div>
                     <div className="flex justify-between"><span className="text-slate-500">用户名</span><span className="mono">{activeHost.username}</span></div>
                     <div className="flex justify-between"><span className="text-slate-500">认证方式</span><span>{authTypeLabel(activeHost.auth_type)}{activeHost.has_password ? '（已存加密密码）' : ''}</span></div>
@@ -2246,7 +2236,7 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
                       : '允许 Root 密码登录 (yes)';
                 const rootOk = sshPolicy.permit_root_login !== 'yes';
                 const portOk = sshPolicy.port !== 22;
-                const hardenCmd = `# 1. 备份配置\nsudo cp /etc/ssh/sshd_config /etc/ssh/sshd_config.bak\n# 2. 按需编辑（推荐 PasswordAuthentication no + PermitRootLogin prohibit-password）\nsudo nano /etc/ssh/sshd_config\n# 3. 校验语法无误后再重载（请保持当前终端不要关闭）\nsudo sshd -t && sudo systemctl reload sshd`;
+                const hardenCmd = `# 1. 备份配置\nsudo cp /etc/ssh/sshd_config /etc/ssh/sshd_config.bak\n# 2. 按需编辑（推荐 PasswordAuthentication no + PermitRootLogin prohibit-password）\nsudo nano /etc/ssh/sshd_config\n# 3. 校验语法无误后再重载（请保持当前终端不要关闭）\nsudo sshd -t && sudo systemctl reload sshd`; // i18n-ignore
                 return (
                 <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
                   <div className="lg:col-span-7 bg-white border border-slate-200 rounded-xl p-5 space-y-4 text-xs">
@@ -2406,7 +2396,7 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
             <div className="border-t border-slate-100 pt-2 text-xs text-slate-400 px-3 flex items-center gap-2" title="数据保存在本机">
               <ShieldCheck size={15}/>{!collapsed && '数据保存在本机'}
             </div>
-            {!desktop && <button className="kd-toggle" onClick={()=>askConfirm({title:'退出登录',message:'终端、端口转发和传输任务都将中断。',confirmText:'退出',onConfirm:logout})}>退出{!collapsed && '登录'}</button>}
+            {!desktop && <button className="kd-toggle" onClick={()=>askConfirm({title:'退出登录',message:'终端、端口转发和传输任务都将中断。',confirmText:'退出',onConfirm:logout})}>{collapsed ? '退出' : '退出登录'}</button>}
           </aside>
           <main className="flex-1 min-w-0 flex flex-col overflow-hidden">
 
@@ -2477,7 +2467,7 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
                   setEditingSnippetId(null);
                   setSnName('');
                   setSnCommand('');
-                  setSnCategory(selectedSnippetCategory !== 'all' ? selectedSnippetCategory : '常规运维');
+                  setSnCategory(selectedSnippetCategory !== 'all' ? selectedSnippetCategory : '常规运维'); // i18n-ignore
                   setSnCategoryOpen(false);
                   setSnRisk('safe');
                   setSnDesc('');
@@ -2489,7 +2479,7 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
                     ? selectedSnippetCategory
                     : 'all';
                 const filteredSnippets = snippets.filter((sn) => {
-                  const cat = (sn.category || '常规运维').trim() || '常规运维';
+                  const cat = (sn.category || '常规运维').trim() || '常规运维'; // i18n-ignore
                   if (activeCat !== 'all' && cat !== activeCat) return false;
                   const q = snippetQuery.trim().toLowerCase();
                   if (!q) return true;
@@ -2577,7 +2567,7 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
                                       : 'bg-white border border-slate-200 text-slate-600 hover:bg-slate-50'
                                   }`}
                                 >
-                                  {cat} <span className="opacity-70">{count}</span>
+                                  {snippetCategoryLabel(cat)} <span className="opacity-70">{count}</span>
                                 </button>
                               ))}
                             </div>
@@ -3026,7 +3016,7 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
 
                         const targetTitle = matchedServer ? matchedServer.name : a.target;
                         const targetSub = matchedServer
-                          ? `ssh, ${matchedServer.username}${matchedServer.group_name ? `, ${matchedServer.group_name}` : ''}`
+                          ? `ssh, ${matchedServer.username}${matchedServer.group_name ? `, ${groupLabel(matchedServer.group_name)}` : ''}`
                           : isGroupAction
                             ? '分组'
                             : isKeyAction
@@ -3368,8 +3358,8 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
                 <div className="space-y-1">
                   <label className="text-slate-500">环境</label>
                   <select value={nhEnv} onChange={e=>setNhEnv(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-slate-200 bg-white">
-                    {Object.entries(environment).map(([k,v])=><option key={k} value={k}>{v}</option>)}
-                    {!environment[nhEnv] && <option value={nhEnv}>{nhEnv}</option>}
+                    {environmentKeys.map(k=><option key={k} value={k}>{environmentLabel(k)}</option>)}
+                    {!environmentLabel(nhEnv) && <option value={nhEnv}>{nhEnv}</option>}
                   </select>
                   <label className="block text-slate-500 pt-2">备注（可选）</label>
                   <input value={nhNote} onChange={(e) => setNhNote(e.target.value)} placeholder="用途说明等" className="w-full px-3 py-2 rounded-lg border border-slate-200" />
@@ -3418,7 +3408,7 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
                     method: 'PUT',
                     body: JSON.stringify({
                       name: snName.trim(),
-                      category: snCategory.trim() || '常规运维',
+                      category: snCategory.trim() || '常规运维', // i18n-ignore
                       command: snCommand,
                       risk_level: snRisk,
                       description: snDesc.trim(),
@@ -3430,7 +3420,7 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
                     method: 'POST',
                     body: JSON.stringify({
                       name: snName.trim(),
-                      category: snCategory.trim() || '常规运维',
+                      category: snCategory.trim() || '常规运维', // i18n-ignore
                       command: snCommand,
                       risk_level: snRisk,
                       description: snDesc.trim(),
@@ -3487,7 +3477,7 @@ function Workspace({ user, logout }: { user: UserInfo; logout: () => void }) {
                           snCategory.trim() === cat ? 'text-[#1A85FF] font-medium bg-blue-50/50' : 'text-slate-700'
                         }`}
                       >
-                        <span className="truncate">{cat}</span>
+                        <span className="truncate">{snippetCategoryLabel(cat)}</span>
                         <span className="text-[11px] text-slate-400">{count}</span>
                       </button>
                     ))}

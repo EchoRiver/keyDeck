@@ -233,6 +233,11 @@ with sync_playwright() as pw:
         shot(name)
     page.locator('aside').get_by_title('主机',exact=True).click()
     page.locator('article').first.get_by_title('管理主机').click()
+    for action in ('内置终端', '外部终端', '检查 TCP 端口'):
+        expect(button(action)).to_have_count(0)
+    button('返回主机列表').click()
+    expect(page.locator('article')).to_have_count(4)
+    page.locator('article').first.get_by_title('管理主机').click()
     assert 'servers/1/host-keys' not in requests
     button('查看本机指纹').click()
     expect(page.get_by_role('region',name='服务器身份').get_by_text(sample,exact=True)).to_be_visible()

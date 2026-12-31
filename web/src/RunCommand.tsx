@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { Check, Copy, X } from 'lucide-react';
 import { apiFetch, type ServerItem, type SnippetItem } from './api';
-import { endpoint } from './Hosts';
+import { endpoint, groupLabel } from './Hosts';
 import { promptSessionCredential, sessionCredentialNeeded } from './sessionCredential';
 
 interface Result {
@@ -40,7 +40,7 @@ export function RunCommand({ servers, snippet, close, reload, confirm }: Props) 
   const groups = useMemo(() => {
     const map = new Map<string, string[]>();
     for (const s of servers) {
-      const g = (s.group_name || '默认分组').trim() || '默认分组';
+      const g = (s.group_name || '默认分组').trim() || '默认分组'; // i18n-ignore
       const list = map.get(g) || [];
       list.push(s.id);
       map.set(g, list);
@@ -239,7 +239,7 @@ export function RunCommand({ servers, snippet, close, reload, confirm }: Props) 
                     />
                     <span className="font-medium text-slate-900 truncate">{s.name}</span>
                     <span className="mono text-slate-500 truncate">{endpoint(s)}</span>
-                    <span className="ml-auto text-[11px] text-slate-400 shrink-0">{s.group_name}</span>
+                    <span className="ml-auto text-[11px] text-slate-400 shrink-0">{groupLabel(s.group_name)}</span>
                   </label>
                 );
               })
